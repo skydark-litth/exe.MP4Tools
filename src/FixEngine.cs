@@ -38,6 +38,8 @@ namespace FixVideoTimeLine
         public string Mode;
         public int ExitCode;
         public double Seconds;
+        /// <summary>本次尝试失败的归类原因（成功时为 None）。供日志尾部的降级汇总使用。</summary>
+        public FailureKind Kind = FailureKind.None;
     }
 
     /// <summary>FFmpeg 调用与修复流程。</summary>
@@ -199,6 +201,8 @@ namespace FixVideoTimeLine
 
                 // 本条尝试失败：不单独写日志。若还有下一轮，由下一轮开头的「降级：…」带上
                 // 退出码与用时；若没有下一轮，由调用方（MainForm）统一写「结果：失败（…）」。
+                // 归类原因记在 attempt 上，供日志尾部的降级汇总使用。
+                attempt.Kind = FailureClassifier.Classify(lines, exit);
                 last = r;
             }
 

@@ -5,6 +5,24 @@ using System.IO;
 
 namespace FixVideoTimeLine
 {
+    /// <summary>一个「增强档失败、改用基础档重做成功」的文件记录，用于日志尾部的降级汇总。</summary>
+    internal class DegradedItem
+    {
+        /// <summary>源文件完整路径。</summary>
+        public string File;
+        /// <summary>增强档那次尝试的退出码。</summary>
+        public int ExitCode;
+        /// <summary>增强档失败的归类原因。</summary>
+        public FailureKind Kind;
+
+        public DegradedItem(string file, int exitCode, FailureKind kind)
+        {
+            File = file;
+            ExitCode = exitCode;
+            Kind = kind;
+        }
+    }
+
     /// <summary>弹出窗口文案构造（纯函数，便于回归测试与复用）。
     ///
     /// 统一规则：所有弹窗一律只给「条数 + 输出方式 + 输出位置」的汇总，
@@ -222,6 +240,27 @@ namespace FixVideoTimeLine
             return string.Format(CultureInfo.InvariantCulture,
                 "结果：失败（增强与基础模式均失败，退出码 {0}，用时 {1:N1} 秒，原因：{2} / {3}）",
                 exitCode, seconds, reason, kindName);
+        }
+
+        /// <summary>日志尾部的「降级汇总」：逐个列出降级文件与增强档失败原因。
+        /// 只写日志文件；界面仍只给条数（受众分离规则不变）。
+        /// 没有任何降级文件时返回空数组，调用方据此不写任何内容。</summary>
+        public static string[] DegradedSummaryLines(List<DegradedItem> items)
+        {
+            if (items == null || items.Count == 0) return new string[0];
+
+            var lines = new List<string>();
+            lines.Add(string.Format(CultureInfo.InvariantCulture,
+                "===== 降级汇总：共 {0} 个文件（增强模式失败，已改用基础模式重做成功） =====",
+                items.Count));
+            for (int i = 0; i < items.Count; i++)
+            {
+                DegradedItem it = items[i];
+                lines.Add(string.Format(CultureInfo.InvariantCulture,
+                    "  [{0}] {1}  ← 退出码 {2}，{3}",
+                    i + 1, it.File, it.ExitCode, FailureClassifier.Describe(it.Kind)));
+            }
+            return lines.ToArray();
         }
 
         /// <summary>测试/审计用：统计子串出现次数（大小写不敏感）。</summary>

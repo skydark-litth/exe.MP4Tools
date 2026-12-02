@@ -909,6 +909,8 @@ namespace FixVideoTimeLine
 
             int okCount = 0, failCount = 0, skipCount = 0, degradedCount = 0, spaceSkipCount = 0;
             var failStats = new Dictionary<string, List<FailureKind>>(StringComparer.OrdinalIgnoreCase);
+            // 降级文件清单（按执行顺序），队列结束后写到日志尾部
+            var degradeStats = new List<DegradedItem>();
 
             try
             {
@@ -1062,6 +1064,13 @@ namespace FixVideoTimeLine
                             AppendDegraded(string.Format(CultureInfo.InvariantCulture,
                                 "{0} {1} 降级完成：{2}{3}",
                                 tag, name, tailInfo, overwrite ? "，源文件已被替换" : ""));
+
+                            // 记录增强档那次的退出码与失败原因，供日志尾部的降级汇总使用
+                            Attempt bad = (result.Attempts != null && result.Attempts.Count > 0)
+                                ? result.Attempts[0] : null;
+                            degradeStats.Add(new DegradedItem(file,
+                                bad != null ? bad.ExitCode : result.ExitCode,
+                                bad != null ? bad.Kind : FailureKind.Other));
                         }
                         else
                         {
@@ -1105,6 +1114,10 @@ namespace FixVideoTimeLine
                 }
 
                 ReportFailures(failStats);
+
+                // 日志尾部：单独列出所有降级文件与增强档失败原因（界面仍只给条数）
+                string[] degLines = DialogText.DegradedSummaryLines(degradeStats);
+                for (int i = 0; i < degLines.Length; i++) Log.Warn(degLines[i]);
 
                 // 结束汇总必须写进「执行过程展示框」——最终用户只看这个框，
                 // 状态栏那行字只是附属提示，不能作为唯一出口。
