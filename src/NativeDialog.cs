@@ -130,6 +130,7 @@ namespace FixVideoTimeLine
         private const uint FOS_PATHMUSTEXIST = 0x0800;
         private const uint SIGDN_FILESYSPATH = 0x80058000;
         private const int S_OK = 0;
+        private const int HRESULT_CANCELLED = unchecked((int)0x800704C7);
         private static readonly Guid IID_IShellItem = new Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe");
 
         private static IFileOpenDialog Create()
@@ -140,14 +141,18 @@ namespace FixVideoTimeLine
         private static void ApplyStart(IFileOpenDialog dlg, string initial)
         {
             if (string.IsNullOrEmpty(initial)) return;
+            IShellItem start = null;
             try
             {
-                IShellItem start;
                 Guid iid = IID_IShellItem;
                 SHCreateItemFromParsingName(initial, IntPtr.Zero, ref iid, out start);
                 dlg.SetFolder(start);
             }
             catch { }
+            finally
+            {
+                if (start != null) { try { Marshal.FinalReleaseComObject(start); } catch { } }
+            }
         }
 
         private static string PathOf(IShellItem item)
@@ -170,12 +175,14 @@ namespace FixVideoTimeLine
         // 注意：下面两个接口的 GetResults / GetSelectedItems 槽位保留声明——
         // IFileOpenDialog 的 vtable 必须完整，缺槽位会让调用落到错误位置。
 
-        /// <summary>选择文件夹（现代样式）。返回 null 表示用户取消。</summary>
+        /// <summary>选择文件夹（现代样式）。返回 null 表示用户取消；COM 失败抛异常并由调用方提示。</summary>
         public static string PickFolder(string title, string initial, IntPtr owner)
         {
+            IFileOpenDialog dlg = null;
+            IShellItem res = null;
             try
             {
-                IFileOpenDialog dlg = Create();
+                dlg = Create();
                 uint opts;
                 dlg.GetOptions(out opts);
                 dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
@@ -183,14 +190,15 @@ namespace FixVideoTimeLine
                 if (!string.IsNullOrEmpty(title)) dlg.SetTitle(title);
                 dlg.SetOkButtonLabel("选择此文件夹");
                 int hr = dlg.Show(owner);
-                if (hr != S_OK) return null;
-                IShellItem res;
+                if (hr == HRESULT_CANCELLED) return null;
+                if (hr != S_OK) Marshal.ThrowExceptionForHR(hr);
                 dlg.GetResult(out res);
                 return PathOf(res);
             }
-            catch
+            finally
             {
-                return null;
+                if (res != null) { try { Marshal.FinalReleaseComObject(res); } catch { } }
+                if (dlg != null) { try { Marshal.FinalReleaseComObject(dlg); } catch { } }
             }
         }
     }

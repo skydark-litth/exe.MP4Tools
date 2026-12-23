@@ -30,7 +30,8 @@ namespace FixVideoTimeLine
 
             try
             {
-                Application.Run(new MainForm());
+                // 启动页为软件主界面；功能窗口（MainForm 等）为二级窗口，由启动页按钮打开
+                Application.Run(new StartForm());
             }
             finally
             {

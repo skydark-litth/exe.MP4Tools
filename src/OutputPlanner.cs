@@ -184,49 +184,59 @@ namespace FixVideoTimeLine
             catch { }
 
             ClearReadOnly(workingFile);
-            // 只读的源文件会让 File.Replace 直接抛 UnauthorizedAccessException（此前未被捕获，
-            // 异常穿透导致替换失败），因此必须提前清位。
+            // 只读的源文件会让 File.Replace 直接抛 UnauthorizedAccessException，因此必须提前清位。
             ClearReadOnly(inputFile);
 
+            // 无论成功、异常还是兜底中途失败，只要原路径文件存在就还原只读位；
+            // 替换成功时 inputFile 已是新文件，按原只读状态恢复（原本非只读绝不添加只读）。
             try
             {
-                // File.Replace：destination(原文件) 被 source(临时文件) 内容替换，不保留备份（第3参 null）。
-                // 同卷跨目录可用；跨卷 / 不支持的文件系统会抛异常，走下面兜底。
-                File.Replace(workingFile, inputFile, null);
+                try
+                {
+                    // File.Replace：destination(原文件) 被 source(临时文件) 内容替换，不保留备份（第3参 null）。
+                    // 同卷跨目录可用；跨卷 / 不支持的文件系统会抛异常，走下面兜底。
+                    File.Replace(workingFile, inputFile, null);
+                    RestoreReadOnly(inputFile, srcWasReadOnly);
+                    return;
+                }
+                catch (PlatformNotSupportedException) { }
+                catch (NotSupportedException) { }
+                catch (IOException)
+                {
+                    // 某些卷/文件系统不支持 Replace（跨卷、FAT、网络盘等），走下面的非原子兜底
+                }
+
+                // ---- 非原子兜底：备份原文件 → 移入临时文件 → 删除备份 ----
+                string backup = inputFile + AppConfig.OutFileSuffix + ".bak";
+                int n = 1;
+                while (File.Exists(backup))
+                {
+                    backup = inputFile + AppConfig.OutFileSuffix + n + ".bak";
+                    n++;
+                }
+
+                File.Move(inputFile, backup);
+                try
+                {
+                    File.Move(workingFile, inputFile);
+                }
+                catch
+                {
+                    // 新文件没能就位：尽力把备份还原回原路径，保证源文件不丢
+                    try { if (!File.Exists(inputFile)) File.Move(backup, inputFile); }
+                    catch { }
+                    throw;
+                }
+
+                ClearReadOnly(backup);
+                TryDelete(backup);
                 RestoreReadOnly(inputFile, srcWasReadOnly);
-                return;
             }
-            catch (PlatformNotSupportedException) { }
-            catch (NotSupportedException) { }
-            catch (IOException)
+            finally
             {
-                // 某些卷/文件系统不支持 Replace（跨卷、FAT、网络盘等），走下面的非原子兜底
+                // 任何异常路径（含 UnauthorizedAccessException / 兜底移动失败）都恢复源只读位。
+                if (File.Exists(inputFile)) RestoreReadOnly(inputFile, srcWasReadOnly);
             }
-
-            // ---- 非原子兜底：备份原文件 → 移入临时文件 → 删除备份 ----
-            string backup = inputFile + AppConfig.OutFileSuffix + ".bak";
-            int n = 1;
-            while (File.Exists(backup))
-            {
-                backup = inputFile + AppConfig.OutFileSuffix + n + ".bak";
-                n++;
-            }
-
-            File.Move(inputFile, backup);
-            try
-            {
-                File.Move(workingFile, inputFile);
-            }
-            catch
-            {
-                // 新文件没能就位：尽力把备份还原回原路径，保证源文件不丢
-                try { if (!File.Exists(inputFile)) File.Move(backup, inputFile); }
-                catch { }
-                throw;
-            }
-
-            TryDelete(backup);
-            RestoreReadOnly(inputFile, srcWasReadOnly);
         }
 
         /// <summary>
@@ -242,6 +252,62 @@ namespace FixVideoTimeLine
             if (string.Equals(workingFile, finalPath, StringComparison.OrdinalIgnoreCase)) return;
             if (!IsWorkingFile(workingFile)) return;
             TryDelete(workingFile);
+        }
+
+        /// <summary>
+        /// 非覆盖模式失败/停止时清理半成品输出；覆盖模式丢弃临时工作文件。
+        /// 非覆盖模式只删除本次运行新建或改写过的文件（避免 FFmpeg 未触碰目标就失败时误删原有文件）。
+        /// </summary>
+        public static void DiscardFailedOutput(string workingFile, string finalPath, OutputMode mode,
+            bool existedBefore, long lenBefore, DateTime writeBeforeUtc)
+        {
+            if (mode == OutputMode.Overwrite)
+            {
+                DiscardWorking(workingFile, finalPath, mode);
+                return;
+            }
+            if (string.IsNullOrEmpty(workingFile)) return;
+            try
+            {
+                if (!File.Exists(workingFile)) return;
+                bool changed = !existedBefore;
+                if (!changed)
+                {
+                    var fi = new FileInfo(workingFile);
+                    changed = fi.Length != lenBefore
+                        || fi.LastWriteTimeUtc != writeBeforeUtc;
+                }
+                if (!changed) return;
+                ClearReadOnly(workingFile);
+                TryDelete(workingFile);
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// 覆盖模式提交失败时保留修复结果：把临时工作文件移到运行目录\recovery 下带可读文件名，
+        /// 供用户手动恢复/排查；temp 统一清理不会动 recovery 目录。
+        /// </summary>
+        public static string PreserveWorkingFile(string inputFile, string workingFile)
+        {
+            if (string.IsNullOrEmpty(workingFile) || !File.Exists(workingFile)) return workingFile;
+            string dir = AppConfig.RecoveryDir;
+            if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            string stem = Path.GetFileNameWithoutExtension(inputFile);
+            string ext = Path.GetExtension(inputFile);
+            if (string.IsNullOrEmpty(stem)) stem = "recovered";
+            DateTime now = DateTime.Now;
+            string baseName = stem + "_" + now.ToString("yyyyMMdd_HHmmss", System.Globalization.CultureInfo.InvariantCulture);
+            string dest = Path.Combine(dir, baseName + ext);
+            int n = 1;
+            while (File.Exists(dest))
+            {
+                dest = Path.Combine(dir, baseName + "_" + n.ToString(System.Globalization.CultureInfo.InvariantCulture) + ext);
+                n++;
+            }
+            ClearReadOnly(workingFile);
+            File.Move(workingFile, dest);
+            return dest;
         }
 
         /// <summary>
@@ -285,20 +351,79 @@ namespace FixVideoTimeLine
             {
                 try
                 {
-                    string stem = Path.GetFileNameWithoutExtension(files[i]);
-                    if (string.IsNullOrEmpty(stem)) continue;
-
-                    // 当前命名：32 位 hex 主名 + 视频扩展名；
-                    // 历史命名：主名含 .__genpts_tmp_ 标记。其它文件一律保留。
-                    bool isTemp = (IsMd5Name(stem) && IsVideoExtName(files[i]))
-                        || stem.IndexOf(AppConfig.WorkingMark, StringComparison.OrdinalIgnoreCase) >= 0;
-                    if (!isTemp) continue;
+                    if (!IsTempOwnedFile(files[i])) continue;
 
                     ClearReadOnly(files[i]);
                     File.Delete(files[i]);
                 }
                 catch { }
             }
+        }
+
+        /// <summary>
+        /// 是否为本程序 temp 目录内拥有的临时文件：
+        /// ① 覆盖模式工作文件：32 位 hex 主名 + 视频扩展名，含冲突避让的后缀 _1 / _guid；
+        /// ② 内嵌字幕抽取临时文件：32 位 hex 主名 + _burn.tmp / _softN.tmp + 字幕扩展名；
+        /// ③ 历史命名：主名含 .__genpts_tmp_ 标记。其它文件一律保留。
+        /// </summary>
+        public static bool IsTempOwnedFile(string path)
+        {
+            try
+            {
+                string name = Path.GetFileName(path);
+                if (string.IsNullOrEmpty(name)) return false;
+                if (name.IndexOf(AppConfig.WorkingMark, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+
+                string stem = Path.GetFileNameWithoutExtension(path);
+                if (string.IsNullOrEmpty(stem)) return false;
+
+                if (IsVideoExtName(path) && IsWorkingStem(stem)) return true;
+
+                // 字幕抽取临时名：hash_burn.tmp 或 hash_softN.tmp（扩展名 .srt/.ass/.ssa）
+                string ext = Path.GetExtension(path).ToLowerInvariant();
+                if (ext == ".srt" || ext == ".ass" || ext == ".ssa")
+                {
+                    if (stem.Length > 32 && stem[32] == '_')
+                    {
+                        string hash = stem.Substring(0, 32);
+                        string tail = stem.Substring(33);
+                        if (IsMd5Name(hash) && (tail == "burn.tmp" || IsSoftTmpTail(tail))) return true;
+                    }
+                }
+                return false;
+            }
+            catch { return false; }
+        }
+
+        private static bool IsWorkingStem(string stem)
+        {
+            if (IsMd5Name(stem)) return true;
+            if (stem.Length > 33 && stem[32] == '_')
+            {
+                string hash = stem.Substring(0, 32);
+                string suffix = stem.Substring(33);
+                if (!IsMd5Name(hash)) return false;
+                if (suffix.Length == 0) return false;
+                // 冲突避让：hash_1、hash_2... 或 hash_<32位guid>
+                bool digits = true;
+                for (int i = 0; i < suffix.Length; i++)
+                    if (suffix[i] < '0' || suffix[i] > '9') { digits = false; break; }
+                if (digits) return true;
+                if (suffix.Length == 32 && IsMd5Name(suffix)) return true;
+            }
+            return false;
+        }
+
+        private static bool IsSoftTmpTail(string tail)
+        {
+            // softN.tmp
+            if (!tail.StartsWith("soft", StringComparison.Ordinal)) return false;
+            if (!tail.EndsWith(".tmp", StringComparison.Ordinal)) return false;
+            string mid = tail.Substring(4, tail.Length - 4 - 4);
+            if (mid.Length == 0) return false;
+            for (int i = 0; i < mid.Length; i++)
+                if (mid[i] < '0' || mid[i] > '9') return false;
+            return true;
         }
 
         private static bool IsVideoExtName(string path)

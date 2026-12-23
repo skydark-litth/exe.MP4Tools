@@ -33,7 +33,8 @@ namespace FixVideoTimeLine
         private string _lastOutputDir;   // 输出目录（弹窗只给目录，不罗列文件）
         private volatile bool _stopRequested;
         private volatile System.Diagnostics.Process _currentProcess;
-        private bool _running;
+        private volatile bool _running;
+        private bool _closeWhenStopped;
 
         // ---- 日志配色（GUI 面向最终用户；LOG 文件保留全量明细） ----
         private static readonly Color CInfo = Color.FromArgb(0x2C, 0x2C, 0x2A);      // 普通信息
@@ -71,7 +72,7 @@ namespace FixVideoTimeLine
 
         private void InitializeUi()
         {
-            Text = AppConfig.AppName + "  v" + AppConfig.AppVer;
+            Text = AppConfig.FixFeatureName + "  v" + AppConfig.AppVer;
             ClientSize = new Size(760, 752);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -675,6 +676,12 @@ namespace FixVideoTimeLine
                     AppendOk("FFmpeg 已安装：" + got);
                     AppendOk("版本：" + FfmpegManager.Version(got));
                 }
+                catch (OperationCanceledException)
+                {
+                    AppendWarn("已取消获取 FFmpeg；未安装任何文件。");
+                    Log.Warn("用户取消获取 FFmpeg");
+                    SetStatus("已取消获取 FFmpeg");
+                }
                 catch (Exception ex)
                 {
                     AppendError("FFmpeg 获取失败：" + ex.Message);
@@ -688,6 +695,11 @@ namespace FixVideoTimeLine
                     UpdateFfmpegLabelSafe();
                     _running = false;
                     SetBusy(false);
+                    if (_closeWhenStopped)
+                    {
+                        _closeWhenStopped = false;
+                        Ui(delegate { if (!IsDisposed && !Disposing) Close(); });
+                    }
                 }
             });
             worker.IsBackground = true;
@@ -839,6 +851,11 @@ namespace FixVideoTimeLine
             _running = false;
             _currentProcess = null;
             SetBusy(false);
+            if (_closeWhenStopped)
+            {
+                _closeWhenStopped = false;
+                Ui(delegate { if (!IsDisposed && !Disposing) Close(); });
+            }
         }
 
         /// <summary>构造预览并在 UI 线程弹确认；返回是否继续。
@@ -885,10 +902,11 @@ namespace FixVideoTimeLine
             });
         }
 
-        /// <summary>真正的修复流程（后台线程）。所有 UI 访问必须经由 Ui()/日志助手/SetStatus()。</summary>
+        /// <summary>真正执行修复流程（后台线程）。所有 UI 访问必须经由 Ui()/日志助手/SetStatus()。</summary>
         private void RunFixWorker(List<string> files, bool skipExists, OutputMode mode)
         {
             bool overwrite = mode == OutputMode.Overwrite;
+            bool preserveInTemp = false;
             // 清理上次异常退出可能残留的临时文件与空目录（仅动运行目录\temp，幂等）
             try { OutputPlanner.SweepStaleTemp(); } catch { }
 
@@ -991,6 +1009,23 @@ namespace FixVideoTimeLine
                         string.Format(CultureInfo.InvariantCulture, "当前：{0} (0%)", name));
 
                     int lastPct = -1;
+                    bool outExistedBefore = false;
+                    long outLenBefore = 0;
+                    DateTime outWriteBeforeUtc = DateTime.MinValue;
+                    if (!overwrite)
+                    {
+                        try
+                        {
+                            if (File.Exists(workFile))
+                            {
+                                outExistedBefore = true;
+                                var ofiBefore = new FileInfo(workFile);
+                                outLenBefore = ofiBefore.Length;
+                                outWriteBeforeUtc = ofiBefore.LastWriteTimeUtc;
+                            }
+                        }
+                        catch { }
+                    }
                     var result = FixEngine.FixOne(
                         ff, file, workFile,
                         // ffmpeg 原始输出**不再进 GUI**（受众是开发者/管理员），只写文件日志
@@ -1022,7 +1057,7 @@ namespace FixVideoTimeLine
                         string donePath;
                         if (overwrite)
                         {
-                            // 用修复结果安全替换原文件；替换失败计失败并清理临时文件，源文件不动
+                            // 用修复结果安全替换原文件；替换失败计失败并清理/保留临时文件，源文件不动
                             try
                             {
                                 OutputPlanner.Commit(file, workFile);
@@ -1030,11 +1065,22 @@ namespace FixVideoTimeLine
                             catch (Exception cex)
                             {
                                 // 走到这里源文件一定还在（File.Replace 未发生，或兜底已还原备份）。
-                                // 保留临时文件以便排查 / 手动恢复，不自动删除。
+                                // 保留临时文件以便排查 / 手动恢复：移到运行目录\recovery，避免被 temp 清理删掉。
+                                string keptPath = workFile;
+                                try
+                                {
+                                    keptPath = OutputPlanner.PreserveWorkingFile(file, workFile);
+                                }
+                                catch (Exception pex)
+                                {
+                                    preserveInTemp = true;
+                                    Log.Warn("修复结果转入 recovery 目录失败（保留在 temp）：" + pex.Message);
+                                    keptPath = workFile;
+                                }
                                 Log.Err("替换原文件失败：" + cex.Message);
                                 AppendFail(string.Format(CultureInfo.InvariantCulture,
                                     "{0} {1} 修复失败：修复已完成但替换原文件失败（{2}）", tag, name, cex.Message));
-                                AppendMuted("  源文件未改动；修复结果临时文件保留在：" + workFile);
+                                AppendMuted("  源文件未改动；修复结果已保留：" + keptPath);
                                 RecordFail(failStats, file, FailureClassifier.Classify(result.Lines, result.ExitCode));
                                 failCount++;
                                 SetProgress(0);
@@ -1084,7 +1130,8 @@ namespace FixVideoTimeLine
                     }
                     else if (result.ExitCode == FixEngine.StoppedExitCode)
                     {
-                        if (overwrite) OutputPlanner.DiscardWorking(workFile, finalPath, mode);
+                        OutputPlanner.DiscardFailedOutput(workFile, finalPath, mode,
+                            outExistedBefore, outLenBefore, outWriteBeforeUtc);
                         Log.Warn(DialogText.BlockStopped(result.Seconds()));
                         AppendStopped(string.Format(CultureInfo.InvariantCulture,
                             "{0} {1} 已停止：处理被中断，不计入失败，源文件未改动", tag, name));
@@ -1093,7 +1140,8 @@ namespace FixVideoTimeLine
                     }
                     else
                     {
-                        if (overwrite) OutputPlanner.DiscardWorking(workFile, finalPath, mode);
+                        OutputPlanner.DiscardFailedOutput(workFile, finalPath, mode,
+                            outExistedBefore, outLenBefore, outWriteBeforeUtc);
                         FailureKind kind = FailureClassifier.Classify(result.Lines, result.ExitCode);
                         string reason = FailureClassifier.Describe(kind);
                         Log.Err(DialogText.BlockFailed(result.ExitCode, result.Seconds(),
@@ -1152,6 +1200,12 @@ namespace FixVideoTimeLine
                     ShowSummary(okCount, failCount, skippedTotal, degradedCount, spaceSkipCount, failStats);
                 }
             }
+            catch (OperationCanceledException)
+            {
+                Log.Warn("用户停止：已取消 FFmpeg 下载");
+                AppendStopped("已停止：已取消 FFmpeg 下载，未开始修复。");
+                SetStatus("已停止");
+            }
             catch (Exception ex)
             {
                 Log.Err("[错误] " + ex.Message);
@@ -1165,11 +1219,20 @@ namespace FixVideoTimeLine
                 SetProgressText(null, null);
                 // 整个队列处理完毕（正常结束 / 用户停止 / 出错）后，一次性清理 temp：
                 // 删除残留临时文件并自底向上删空目录，直到 temp 根本身。
-                try { OutputPlanner.CleanupTempRoot(); } catch { }
+                // 若提交失败且结果留在 temp 供恢复（recovery 搬迁失败）则跳过本次清理。
+                if (!preserveInTemp)
+                {
+                    try { OutputPlanner.CleanupTempRoot(); } catch { }
+                }
                 Log.Close();
                 _running = false;
                 _currentProcess = null;
                 SetBusy(false);
+                if (_closeWhenStopped)
+                {
+                    _closeWhenStopped = false;
+                    Ui(delegate { if (!IsDisposed && !Disposing) Close(); });
+                }
             }
         }
 
@@ -1285,13 +1348,10 @@ namespace FixVideoTimeLine
 
         private void OnCancel()
         {
+            // 只置停止标志：由 FixEngine.RunFfmpeg 的轮询统一杀进程并返回 StoppedExitCode，
+            // 避免外部先杀导致 killed=false、停止被误计为失败。
             _stopRequested = true;
-            var p = _currentProcess;
-            if (p != null)
-            {
-                try { p.Kill(); } catch { }
-            }
-            AppendStopped("已发送停止指令。");
+            AppendStopped("已发送停止指令，正在中止当前任务…");
         }
 
         private void OnOpenOutput()
@@ -1335,12 +1395,14 @@ namespace FixVideoTimeLine
         {
             if (_running)
             {
-                DialogResult r = MessageBox.Show("正在修复中，确定要退出吗？", AppConfig.AppName,
+                DialogResult r = MessageBox.Show("正在修复中，确定要停止并退出吗？", AppConfig.AppName,
                     MessageBoxButtons.YesNo, MessageBoxIcon.Question);
                 if (r != DialogResult.Yes) { e.Cancel = true; return; }
                 _stopRequested = true;
-                var p = _currentProcess;
-                if (p != null) { try { p.Kill(); } catch { } }
+                _closeWhenStopped = true;
+                AppendStopped("正在停止并关闭…");
+                e.Cancel = true;
+                return;
             }
             base.OnFormClosing(e);
         }

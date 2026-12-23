@@ -295,6 +295,9 @@ namespace FixVideoTimeLine
                     System.Threading.Thread.Sleep(50);
                 }
                 try { p.WaitForExit(); } catch { }
+                // 停止竞态兜底：即使用户停止与进程自行退出几乎同时发生（进程先退出、killed 仍为 false），
+                // 只要停止标志已置位就返回 StoppedExitCode，绝不计入失败。
+                if (shouldStop != null && shouldStop()) killed = true;
                 exitCode = killed ? StoppedExitCode : SafeExitCode(p);
             }
             catch (Exception ex)

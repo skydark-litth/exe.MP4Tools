@@ -18,17 +18,24 @@ namespace FixVideoTimeLine
         /// <summary>把文件/文件夹混合清单展开成视频文件清单（去重、排序）。</summary>
         public static ScanResult Expand(IEnumerable<string> paths, bool includeSub)
         {
-            return Expand(paths, includeSub, null, null);
+            return Expand(paths, includeSub, null, null, null);
+        }
+
+        public static ScanResult Expand(IEnumerable<string> paths, bool includeSub,
+            Action<string> onDir, Func<bool> shouldStop)
+        {
+            return Expand(paths, includeSub, onDir, shouldStop, null);
         }
 
         /// <summary>
         /// 把文件/文件夹混合清单展开成视频文件清单（去重、排序）。
         /// 目录遍历为容错的逐目录递归：单个子目录无权限 / IO 异常只跳过该目录，不影响其余结果。
+        /// excludeSubDir：遍历时跳过直接子目录名等于该值的输出目录（genpts / encoded），可为 null。
         /// </summary>
         /// <param name="onDir">递归时每进入一个目录回调一次（用于后台显示"正在扫描…"），可为 null。</param>
         /// <param name="shouldStop">返回 true 时提前中止扫描，可为 null。</param>
         public static ScanResult Expand(IEnumerable<string> paths, bool includeSub,
-            Action<string> onDir, Func<bool> shouldStop)
+            Action<string> onDir, Func<bool> shouldStop, string excludeSubDir)
         {
             var seen = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
             var result = new ScanResult();
@@ -51,11 +58,11 @@ namespace FixVideoTimeLine
                 {
                     if (includeSub)
                     {
-                        EnumerateVideosRecursive(p, collected, result, onDir, shouldStop);
+                        EnumerateVideosRecursive(p, collected, result, onDir, shouldStop, excludeSubDir);
                     }
                     else
                     {
-                        EnumerateVideosTopOnly(p, collected);
+                        EnumerateVideosTopOnly(p, collected, excludeSubDir);
                     }
                 }
                 else
@@ -77,7 +84,7 @@ namespace FixVideoTimeLine
         }
 
         /// <summary>仅枚举目录本层（不递归），应用排除规则。</summary>
-        private static void EnumerateVideosTopOnly(string dir, List<string> collected)
+        private static void EnumerateVideosTopOnly(string dir, List<string> collected, string excludeSubDir)
         {
             string[] items;
             try { items = Directory.GetFiles(dir); }
@@ -97,7 +104,7 @@ namespace FixVideoTimeLine
         /// 不会像 Directory.GetFiles(AllDirectories) 那样因单个坏目录丢失整棵树的结果。
         /// </summary>
         private static void EnumerateVideosRecursive(string root, List<string> collected,
-            ScanResult result, Action<string> onDir, Func<bool> shouldStop)
+            ScanResult result, Action<string> onDir, Func<bool> shouldStop, string excludeSubDir)
         {
             var stack = new Stack<string>();
             stack.Push(root);
@@ -142,6 +149,14 @@ namespace FixVideoTimeLine
                     {
                         // 跳过联接点 / 符号链接，避免环导致的无限递归
                         if (IsReparsePoint(subDirs[i])) continue;
+                        // 跳过当前目录下直接存在的输出子目录（<源目录>\genpts / <源目录>\encoded），
+                        // 只按「直接子目录名」判断，不再按任意祖先目录名误排除用户真实素材。
+                        if (!string.IsNullOrEmpty(excludeSubDir))
+                        {
+                            string leaf = "";
+                            try { leaf = Path.GetFileName(subDirs[i].TrimEnd('\\', '/')); } catch { }
+                            if (string.Equals(leaf, excludeSubDir, StringComparison.OrdinalIgnoreCase)) continue;
+                        }
                         stack.Push(subDirs[i]);
                     }
                 }
@@ -183,16 +198,24 @@ namespace FixVideoTimeLine
             return a;
         }
 
-        /// <summary>路径中是否含有输出子目录名（genpts）。</summary>
+        /// <summary>路径的直接父目录名是否为输出子目录名（genpts）。
+        /// 只检查直接父目录，不再按任意祖先目录名误判；斜杠/反斜杠分隔均支持。</summary>
         public static bool IsUnderOutputDir(string fullPath)
         {
+            if (string.IsNullOrEmpty(fullPath)) return false;
             string[] parts = fullPath.Split(PathSeps, StringSplitOptions.RemoveEmptyEntries);
-            for (int i = 0; i < parts.Length - 1; i++)
-            {
-                if (string.Equals(parts[i], AppConfig.OutSubDir, StringComparison.OrdinalIgnoreCase))
-                    return true;
-            }
-            return false;
+            if (parts.Length < 2) return false;
+            string parent = parts[parts.Length - 2];
+            return string.Equals(parent, AppConfig.OutSubDir, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>路径的直接父目录名是否等于指定输出子目录名（重编码用 encoded）。</summary>
+        public static bool IsDirectChildOfSubdir(string fullPath, string subDirName)
+        {
+            if (string.IsNullOrEmpty(fullPath) || string.IsNullOrEmpty(subDirName)) return false;
+            string[] parts = fullPath.Split(PathSeps, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length < 2) return false;
+            return string.Equals(parts[parts.Length - 2], subDirName, StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>路径是否位于运行目录下的临时根目录（temp）内。按真实路径前缀比较，

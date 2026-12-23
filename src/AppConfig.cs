@@ -21,8 +21,20 @@ namespace FixVideoTimeLine
     /// <summary>全局配置：路径、扩展名、下载来源等常量。</summary>
     internal static class AppConfig
     {
-        public const string AppName = "修复视频时间轴";
-        public const string AppVer = "2.12";
+        public const string AppName = "视频处理小工具";
+        public const string AppVer = "1.8";
+
+        /// <summary>二级功能窗口的标题名（视频时间轴修复）。</summary>
+        public const string FixFeatureName = "视频时间轴修复";
+
+        /// <summary>二级功能窗口的标题名（视频重编码）。</summary>
+        public const string EncodeFeatureName = "视频重编码";
+
+        /// <summary>编码默认输出子目录名：&lt;源目录&gt;\encoded\&lt;原文件名&gt;.&lt;容器扩展名&gt;</summary>
+        public const string EncodeOutSubDir = "encoded";
+
+        /// <summary>编码配置组文件名（位于运行目录）。</summary>
+        public const string EncodeConfigFile = "encode_config.json";
 
         /// <summary>输出子目录名：&lt;源目录&gt;\genpts\&lt;原文件名&gt;</summary>
         public const string OutSubDir = "genpts";
@@ -35,6 +47,9 @@ namespace FixVideoTimeLine
 
         /// <summary>临时文件统一根目录名（位于运行目录下）：&lt;运行目录&gt;\temp\。</summary>
         public const string TempDirName = "temp";
+
+        /// <summary>覆盖提交失败时保留修复结果的目录名（位于运行目录下）：&lt;运行目录&gt;\recovery\。</summary>
+        public const string RecoveryDirName = "recovery";
 
         /// <summary>认定为视频的扩展名（小写，含点）。</summary>
         public static readonly string[] VideoExt = new string[]
@@ -49,6 +64,13 @@ namespace FixVideoTimeLine
         // ---- 下载来源 ----
         public const string GithubRepo = "BtbN/FFmpeg-Builds";
         public const string GyanDevZip = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
+
+        /// <summary>完整版（full_build）FFmpeg 的 zip 直链，GitHub 上的 gyan.dev 构建镜像。
+        /// gyan.dev 官方只提供 full 的 .7z，程序用 ZipFile 解不了；镜像的 .zip 可直接解压。
+        /// 这是带版本号的直链——ffmpeg 发布新版后需同步更新版本号与文件名。</summary>
+        public const string FullBuildZip =
+            "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-full_build.zip";
+
         public const string FfmpegOrgPage = "https://ffmpeg.org/download.html";
 
         public const string UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
@@ -82,6 +104,9 @@ namespace FixVideoTimeLine
 
         /// <summary>临时文件统一根目录：&lt;运行目录&gt;\temp。</summary>
         public static string TempRoot { get { return Path.Combine(Root, TempDirName); } }
+
+        /// <summary>覆盖提交失败时保留修复结果的目录：&lt;运行目录&gt;\recovery。</summary>
+        public static string RecoveryDir { get { return Path.Combine(Root, RecoveryDirName); } }
 
         public static bool IsVideoExt(string path)
         {
