@@ -103,6 +103,18 @@ namespace FixVideoTimeLine
         /// </summary>
         private static readonly Rule[] TextRules = new Rule[]
         {
+            // —— 硬件加速（必须早于通用「operation not permitted」等规则） ——
+            new Rule("Cannot load nvcuda.dll", FailureKind.MissingComponent),
+            new Rule("Could not dynamically load CUDA", FailureKind.MissingComponent),
+            new Rule("No device available for decoder", FailureKind.MissingComponent),
+            new Rule("Hardware device setup failed", FailureKind.MissingComponent),
+            new Rule("Device creation failed", FailureKind.MissingComponent),
+            new Rule("DLL amfrt64.dll failed to open", FailureKind.MissingComponent),
+            new Rule("Impossible to convert between the formats", FailureKind.CodecUnsupported),
+            new Rule("OpenEncodeSession", FailureKind.CodecUnsupported),
+            new Rule("session limit", FailureKind.CodecUnsupported),
+            new Rule("No NVENC capable devices", FailureKind.MissingComponent),
+
             // —— 磁盘空间不足 ——
             new Rule("No space left on device", FailureKind.DiskFull),
             new Rule("not enough space", FailureKind.DiskFull),

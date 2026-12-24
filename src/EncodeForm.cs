@@ -17,7 +17,10 @@ namespace FixVideoTimeLine
         private class QueuedItem
         {
             public EncodeTask Task;
-            public string Status = "等待中";
+            /// <summary>任务状态标记位：唯一真源，Status 文本由它派生。</summary>
+            public QueueItemState State = QueueItemState.NotStarted;
+            public string Status = "未开始";
+            public string DoneSuffix = "";   // 完成时的体积变化后缀（如 " +12.3%"）
             public int Progress;
         }
 
@@ -25,13 +28,13 @@ namespace FixVideoTimeLine
         {
             public int QueueIndex;
             public EncodeTask Task;
-            public bool Started;
-            public bool Skipped;
+            public bool Claimed;             // 是否已被工作线程领取（动态队列用）
         }
 
         private EncodeConfigStore _store;
         private EncodeSettings _settings;
         private HardwareProbe _probe;
+        private GpuCapability _capability;
         private bool _probeReady;
         private string _probeExe;
         private bool _probing;
@@ -40,6 +43,7 @@ namespace FixVideoTimeLine
         private bool _pendingStartAfterProbe;
         private string _ffmpeg;
         private string _configPath;
+        private string _queuePath;
 
         private bool _uiLoading;
         private bool _editing;
@@ -70,18 +74,23 @@ namespace FixVideoTimeLine
         private readonly object _taskGate = new object();
         private int _runOk, _runFail, _runSkip, _runStop, _runTotal, _runSkipRun;
         private List<RunItem> _runItems;
-        private int[] _runProgress;
+        private List<int> _runProgress;
+        private HashSet<string> _runReserved;
+        private volatile bool _appending;   // 运行中追加任务的写入窗口（UI 线程写、worker 线程读）
 
         // ---------------- 控件：主结构 ----------------
         private TabControl _tabs;
         private ListView _lvQueue;
         private ComboBox _cmbConcurrency;
+        private ComboBox _cmbDecode, _cmbScaleMode, _cmbBitDepth;
         private Button _btnStart, _btnStop;
+        private Button _btnSaveQueue, _btnLoadQueue, _btnClearQueue;
         private Label _lblBanner;
         private Button _btnSaveEdit, _btnCancelEdit;
         private ProgressBar _pgTotal;
         private Label _lblSlots;
         private RichTextBox _txtLog;
+        private System.Windows.Forms.Timer _slotTimer;
 
         // 文件页
         private TextBox _txtSource, _txtTarget, _txtMediaInfo;
@@ -104,6 +113,8 @@ namespace FixVideoTimeLine
         // 字幕页
         private ComboBox _cmbSubMode, _cmbBurnSource, _cmbBurnEmbedded, _cmbAlign;
         private GroupBox _grpBurn, _grpSoft;
+        private Panel _pnlSrtStyle;
+        private Label _lblAssNote;
         private TextBox _txtBurnFile, _txtFont, _txtBurnDelay;
         private Button _btnPickBurnFile, _btnPrimaryColor, _btnOutlineColor;
         private NumericUpDown _numFontSize, _numOutlineW, _numShadow, _numMarginL, _numMarginR, _numMarginV;
@@ -126,6 +137,7 @@ namespace FixVideoTimeLine
         public EncodeForm()
         {
             _configPath = Path.Combine(AppConfig.Root, AppConfig.EncodeConfigFile);
+            _queuePath = Path.Combine(AppConfig.Root, AppConfig.QueueFile);
             _store = EncodeConfigStore.Load(_configPath);
             EncodeProfile cur = _store.Find(_store.CurrentProfile);
             if (cur == null) { cur = _store.Find("默认"); _store.CurrentProfile = "默认"; }
@@ -333,6 +345,7 @@ namespace FixVideoTimeLine
             _cmbCodec.Size = new Size(150, 28);
             _cmbCodec.Items.Add("H.264");
             _cmbCodec.Items.Add("H.265");
+            _cmbCodec.Items.Add("复制视频流（copy）");
             _cmbCodec.SelectedIndexChanged += delegate { OnVideoControlChanged(); };
             p.Controls.Add(_cmbCodec);
 
@@ -456,11 +469,60 @@ namespace FixVideoTimeLine
             p.Controls.Add(_cmbPreset);
             MakeLabel("越靠后越慢、压缩率与画质越高", 338, 292, 420, 26, p);
 
+            // GPU 链路设置：只列出本机实测可用的解码方式
+            MakeLabel("硬件解码：", 16, 326, 84, 26, p);
+            _cmbDecode = new ComboBox();
+            _cmbDecode.DropDownStyle = ComboBoxStyle.DropDownList;
+            _cmbDecode.Location = new Point(104, 324);
+            _cmbDecode.Size = new Size(170, 28);
+            _cmbDecode.SelectedIndexChanged += delegate { OnPipelineControlChanged(); };
+            p.Controls.Add(_cmbDecode);
+            MakeLabel("缩放处理：", 296, 326, 84, 26, p);
+            _cmbScaleMode = new ComboBox();
+            _cmbScaleMode.DropDownStyle = ComboBoxStyle.DropDownList;
+            _cmbScaleMode.Location = new Point(376, 324);
+            _cmbScaleMode.Size = new Size(130, 28);
+            _cmbScaleMode.Items.Add("自动（推荐）");
+            _cmbScaleMode.Items.Add("CPU 处理");
+            _cmbScaleMode.Items.Add("GPU 处理");
+            _cmbScaleMode.SelectedIndexChanged += delegate { OnPipelineControlChanged(); };
+            p.Controls.Add(_cmbScaleMode);
+            // 输出位深与硬件解码/缩放处理同一行，避免页面过高出现滚动条
+            MakeLabel("输出位深：", 530, 326, 84, 26, p);
+            _cmbBitDepth = new ComboBox();
+            _cmbBitDepth.DropDownStyle = ComboBoxStyle.DropDownList;
+            _cmbBitDepth.Location = new Point(610, 324);
+            _cmbBitDepth.Size = new Size(190, 28);
+            _cmbBitDepth.Items.Add("自动（按源推荐）");
+            _cmbBitDepth.Items.Add("8bit");
+            _cmbBitDepth.Items.Add("10bit");
+            _cmbBitDepth.SelectedIndexChanged += delegate { OnPipelineControlChanged(); };
+            p.Controls.Add(_cmbBitDepth);
+            RebuildDecodeCombo();
+
             _lblVideoNote = new Label();
-            _lblVideoNote.Location = new Point(16, 350);
-            _lblVideoNote.Size = new Size(836, 64);
+            _lblVideoNote.Location = new Point(16, 358);
+            _lblVideoNote.Size = new Size(836, 76);
             _lblVideoNote.ForeColor = Color.FromArgb(0x66, 0x66, 0x66);
             p.Controls.Add(_lblVideoNote);
+        }
+
+        /// <summary>按当前文字与字体实测视频页说明区高度，避免末行被裁切；同时不超出选项卡可视区。</summary>
+        private void FitVideoNoteHeight()
+        {
+            if (_lblVideoNote == null || _lblVideoNote.Parent == null) return;
+            Control parent = _lblVideoNote.Parent;
+            if (parent.ClientSize.Height <= 0) return;
+            string text = _lblVideoNote.Text ?? "";
+            Size measured = TextRenderer.MeasureText(text, _lblVideoNote.Font,
+                new Size(_lblVideoNote.Width, 0), TextFormatFlags.WordBreak | TextFormatFlags.NoPadding);
+            int h = measured.Height + 4;
+            if (h < 24) h = 24;
+            int maxBottom = parent.ClientSize.Height - 4;
+            int y = _lblVideoNote.Top;
+            if (y + h > maxBottom) y = Math.Max(356, maxBottom - h);
+            _lblVideoNote.Location = new Point(16, y);
+            _lblVideoNote.Size = new Size(_lblVideoNote.Width, Math.Max(24, Math.Min(h, maxBottom - y)));
         }
 
         private void BuildAudioTab(TabPage p)
@@ -695,56 +757,71 @@ namespace FixVideoTimeLine
             _txtBurnDelay.Leave += delegate { OnBurnDelayEdited(); };
             _grpBurn.Controls.Add(_txtBurnDelay);
 
-            MakeLabel("SRT 样式（ASS 使用文件自带样式）：", 16, 112, 420, 22, _grpBurn);
-            MakeLabel("字体", 16, 150, 38, 24, _grpBurn);
+            // SRT 专用样式区：独立面板，烧录 ASS/SSA 时整体隐藏（ASS 使用文件自带样式）
+            _pnlSrtStyle = new Panel();
+            _pnlSrtStyle.Location = new Point(8, 104);
+            _pnlSrtStyle.Size = new Size(820, 256);
+            _grpBurn.Controls.Add(_pnlSrtStyle);
+
+            MakeLabel("SRT 样式（仅 SRT 字幕使用；ASS/SSA 使用文件自带样式）：", 6, 4, 560, 22, _pnlSrtStyle);
+            MakeLabel("字体", 6, 42, 38, 24, _pnlSrtStyle);
             _txtFont = new TextBox();
-            _txtFont.Location = new Point(62, 146);
+            _txtFont.Location = new Point(52, 38);
             _txtFont.Size = new Size(150, 26);
             _txtFont.Leave += delegate { OnSubtitleStyleChanged(); };
-            _grpBurn.Controls.Add(_txtFont);
-            MakeLabel("字号", 236, 150, 38, 24, _grpBurn);
-            _numFontSize = MakeNum(280, 146, 68, 6, 300, 24, 0, _grpBurn);
-            MakeLabel("主色", 378, 150, 38, 24, _grpBurn);
+            _pnlSrtStyle.Controls.Add(_txtFont);
+            MakeLabel("字号", 226, 42, 38, 24, _pnlSrtStyle);
+            _numFontSize = MakeNum(270, 38, 68, 6, 300, 24, 0, _pnlSrtStyle);
+            MakeLabel("主色", 368, 42, 38, 24, _pnlSrtStyle);
             _btnPrimaryColor = new Button();
-            _btnPrimaryColor.Location = new Point(424, 146);
+            _btnPrimaryColor.Location = new Point(414, 38);
             _btnPrimaryColor.Size = new Size(110, 28);
             _btnPrimaryColor.Click += delegate { OnPickColor(true); };
-            _grpBurn.Controls.Add(_btnPrimaryColor);
-            MakeLabel("描边色", 564, 150, 52, 24, _grpBurn);
+            _pnlSrtStyle.Controls.Add(_btnPrimaryColor);
+            MakeLabel("描边色", 554, 42, 52, 24, _pnlSrtStyle);
             _btnOutlineColor = new Button();
-            _btnOutlineColor.Location = new Point(624, 146);
+            _btnOutlineColor.Location = new Point(614, 38);
             _btnOutlineColor.Size = new Size(110, 28);
             _btnOutlineColor.Click += delegate { OnPickColor(false); };
-            _grpBurn.Controls.Add(_btnOutlineColor);
+            _pnlSrtStyle.Controls.Add(_btnOutlineColor);
 
-            MakeLabel("描边宽", 16, 194, 56, 24, _grpBurn);
-            _numOutlineW = MakeNum(78, 190, 66, 0, 20, 1.0m, 1, _grpBurn);
-            MakeLabel("阴影", 168, 194, 38, 24, _grpBurn);
-            _numShadow = MakeNum(212, 190, 66, 0, 20, 1.0m, 1, _grpBurn);
-            MakeLabel("对齐", 302, 194, 38, 24, _grpBurn);
+            MakeLabel("描边宽", 6, 86, 56, 24, _pnlSrtStyle);
+            _numOutlineW = MakeNum(68, 82, 66, 0, 20, 1.0m, 1, _pnlSrtStyle);
+            MakeLabel("阴影", 158, 86, 38, 24, _pnlSrtStyle);
+            _numShadow = MakeNum(202, 82, 66, 0, 20, 1.0m, 1, _pnlSrtStyle);
+            MakeLabel("对齐", 292, 86, 38, 24, _pnlSrtStyle);
             _cmbAlign = new ComboBox();
             _cmbAlign.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbAlign.Location = new Point(346, 190);
+            _cmbAlign.Location = new Point(336, 82);
             _cmbAlign.Size = new Size(100, 26);
             _cmbAlign.Items.Add("左上"); _cmbAlign.Items.Add("上中"); _cmbAlign.Items.Add("右上");
             _cmbAlign.Items.Add("左中"); _cmbAlign.Items.Add("居中"); _cmbAlign.Items.Add("右中");
             _cmbAlign.Items.Add("左下"); _cmbAlign.Items.Add("下中"); _cmbAlign.Items.Add("右下");
             _cmbAlign.SelectedIndexChanged += delegate { OnSubtitleStyleChanged(); };
-            _grpBurn.Controls.Add(_cmbAlign);
+            _pnlSrtStyle.Controls.Add(_cmbAlign);
 
-            MakeLabel("边距左", 16, 238, 56, 24, _grpBurn);
-            _numMarginL = MakeNum(78, 234, 66, 0, 500, 10, 0, _grpBurn);
-            MakeLabel("边距右", 166, 238, 56, 24, _grpBurn);
-            _numMarginR = MakeNum(226, 234, 66, 0, 500, 10, 0, _grpBurn);
-            MakeLabel("垂直边距", 314, 238, 72, 24, _grpBurn);
-            _numMarginV = MakeNum(392, 234, 66, 0, 500, 20, 0, _grpBurn);
+            MakeLabel("边距左", 6, 130, 56, 24, _pnlSrtStyle);
+            _numMarginL = MakeNum(68, 126, 66, 0, 500, 10, 0, _pnlSrtStyle);
+            MakeLabel("边距右", 156, 130, 56, 24, _pnlSrtStyle);
+            _numMarginR = MakeNum(216, 126, 66, 0, 500, 10, 0, _pnlSrtStyle);
+            MakeLabel("垂直边距", 304, 130, 72, 24, _pnlSrtStyle);
+            _numMarginV = MakeNum(382, 126, 66, 0, 500, 20, 0, _pnlSrtStyle);
 
             var lblStyleNote = new Label();
             lblStyleNote.Text = "说明：SRT 样式通过 libass 强制样式生效；时间为正 = 字幕延后出现，负 = 提前出现。";
-            lblStyleNote.Location = new Point(16, 282);
+            lblStyleNote.Location = new Point(6, 174);
             lblStyleNote.Size = new Size(800, 56);
             lblStyleNote.ForeColor = Color.FromArgb(0x66, 0x66, 0x66);
-            _grpBurn.Controls.Add(lblStyleNote);
+            _pnlSrtStyle.Controls.Add(lblStyleNote);
+
+            _lblAssNote = new Label();
+            _lblAssNote.Text = "当前为 ASS/SSA 字幕：使用文件自带样式，无需设置 SRT 样式参数（字体/字号/颜色/描边/阴影/对齐/边距）。\r\n"
+                + "如需修改样式请在字幕文件内调整；「提前/延后(秒)」对 ASS/SSA 同样生效。";
+            _lblAssNote.Location = new Point(16, 112);
+            _lblAssNote.Size = new Size(800, 56);
+            _lblAssNote.ForeColor = Color.FromArgb(0x55, 0x55, 0x55);
+            _lblAssNote.Visible = false;
+            _grpBurn.Controls.Add(_lblAssNote);
 
             _grpSoft = MakeGroup("MKV 软字幕（封装，不重渲染）", 16, 62, 836, 368, p);
             _dgvSoft = new DataGridView();
@@ -827,6 +904,8 @@ namespace FixVideoTimeLine
                 + "切换配置组只影响之后新加入队列的任务；已在队列里的任务保持各自参数快照。\r\n"
                 + "内置「默认」配置不可删除、不可重命名，但可以修改内容。\r\n\r\n"
                 + "配置文件位置：\r\n" + _configPath + "\r\n\r\n"
+                + "队列下方的三个按钮可手工保存 / 读取 / 清除队列；队列文件位置：\r\n"
+                + _queuePath + "\r\n\r\n"
                 + "配置组里保存的硬件编码器在当前机器不可用时，不阻止切换、不修改配置内容，\r\n"
                 + "该配置生效时自动按软件编码执行并在视频页显著提示。";
         }
@@ -838,11 +917,12 @@ namespace FixVideoTimeLine
 
             _lvQueue = new ListView();
             _lvQueue.Location = new Point(10, 22);
-            _lvQueue.Size = new Size(362, 434);
+            _lvQueue.Size = new Size(362, 390);
             _lvQueue.View = View.Details;
             _lvQueue.FullRowSelect = true;
             _lvQueue.HideSelection = false;
             _lvQueue.MultiSelect = false;
+            _lvQueue.ShowItemToolTips = true;
             _lvQueue.Columns.Add("#", 44);
             _lvQueue.Columns.Add("源文件", 122);
             _lvQueue.Columns.Add("参数摘要", 120);
@@ -878,6 +958,35 @@ namespace FixVideoTimeLine
             };
             _lvQueue.DragDrop += delegate(object s, DragEventArgs e) { OnQueueDrop(e); };
             g.Controls.Add(_lvQueue);
+
+            // 队列底部一行三个等宽等间距按钮（与列表左/右留白对称、纵向居中）
+            _btnSaveQueue = MakeQueueButton("保存队列", 19, g);
+            _btnLoadQueue = MakeQueueButton("读取队列", 137, g);
+            _btnClearQueue = MakeQueueButton("清除队列", 255, g);
+            _btnSaveQueue.Click += delegate { OnSaveQueue(); };
+            _btnLoadQueue.Click += delegate { OnLoadQueue(); };
+            _btnClearQueue.Click += delegate { OnClearQueue(); };
+            UpdateQueueButtons();
+        }
+
+        private Button MakeQueueButton(string text, int x, Control parent)
+        {
+            var b = new Button();
+            b.Text = text;
+            b.Location = new Point(x, 420);
+            b.Size = new Size(108, 30);
+            b.TextAlign = ContentAlignment.MiddleCenter;
+            parent.Controls.Add(b);
+            return b;
+        }
+
+        /// <summary>队列按钮按当前状态启用/禁用：执行中或导入中不允许读取/清除。</summary>
+        private void UpdateQueueButtons()
+        {
+            bool busy = _running || _preparing || _editing || _busyIo;
+            if (_btnSaveQueue != null) _btnSaveQueue.Enabled = !_preparing && !_busyIo;
+            if (_btnLoadQueue != null) _btnLoadQueue.Enabled = !busy;
+            if (_btnClearQueue != null) _btnClearQueue.Enabled = !busy && _queue.Count > 0;
         }
 
         private void BuildWorkPanel()
@@ -898,24 +1007,33 @@ namespace FixVideoTimeLine
 
             _lblSlots = new Label();
             _lblSlots.Location = new Point(14, 54);
-            _lblSlots.Size = new Size(300, h - 54 - 14);
+            _lblSlots.Size = new Size(360, h - 54 - 14);
             _lblSlots.Font = _monoFont;
             _lblSlots.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left;
             g.Controls.Add(_lblSlots);
 
             _txtLog = new RichTextBox();
-            _txtLog.Location = new Point(326, 54);
-            _txtLog.Size = new Size(w - 326 - 14, h - 54 - 14);
+            _txtLog.Location = new Point(386, 54);
+            _txtLog.Size = new Size(w - 386 - 14, h - 54 - 14);
             _txtLog.ReadOnly = true;
             _txtLog.BackColor = Color.White;
             _txtLog.BorderStyle = BorderStyle.FixedSingle;
             _txtLog.WordWrap = false;
             _txtLog.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
             g.Controls.Add(_txtLog);
+
+            // 每秒刷新槽位倒计时（即使 FFmpeg 进度回调稀疏，剩余时间也持续递减）
+            _slotTimer = new System.Windows.Forms.Timer();
+            _slotTimer.Interval = 1000;
+            _slotTimer.Tick += delegate { if (_running) UpdateWorkSlots(); };
         }
 
         /// <summary>公共操作条（位于配置选项卡之外，切换任意选项卡时都可直接操作）：
-        /// 加入队列 / 并发数 / 开始编码 / 停止编码 / 编辑提示。</summary>
+        /// 提示横幅（左侧自适应）+ 右侧集中按钮组（加入队列 / 并发数 / 开始编码 / 停止编码，
+        /// 编辑态在最右追加 保存修改 / 取消编辑），符合右手操作习惯。</summary>
+        private Panel _actionBar;
+        private Label _lblConc;
+
         private void BuildActionBar()
         {
             int w = ClientSize.Width - 16;
@@ -925,26 +1043,25 @@ namespace FixVideoTimeLine
             bar.BorderStyle = BorderStyle.FixedSingle;
             bar.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             Controls.Add(bar);
+            _actionBar = bar;
 
             _btnAddQueue = new Button();
             _btnAddQueue.Text = "加入队列";
             _btnAddQueue.Font = _boldFont;
-            _btnAddQueue.Location = new Point(14, 6);
-            _btnAddQueue.Size = new Size(132, 34);
+            _btnAddQueue.Size = new Size(120, 34);
             _btnAddQueue.Click += delegate { OnAddToQueue(); };
             bar.Controls.Add(_btnAddQueue);
 
-            var lblConc = new Label();
-            lblConc.Text = "并发数：";
-            lblConc.Location = new Point(208, 9);
-            lblConc.Size = new Size(68, 29);
-            lblConc.TextAlign = ContentAlignment.MiddleLeft;
-            bar.Controls.Add(lblConc);
+            _lblConc = new Label();
+            _lblConc.Text = "并发数：";
+            _lblConc.Size = new Size(64, 29);
+            _lblConc.TextAlign = ContentAlignment.MiddleLeft;
+            bar.Controls.Add(_lblConc);
 
             _cmbConcurrency = new ComboBox();
             _cmbConcurrency.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbConcurrency.Location = new Point(278, 11);
-            _cmbConcurrency.Size = new Size(70, 28);
+            _cmbConcurrency.Size = new Size(60, 28);
+            _cmbConcurrency.Items.Add("1");
             _cmbConcurrency.Items.Add("2");
             _cmbConcurrency.Items.Add("3");
             _cmbConcurrency.Items.Add("4");
@@ -955,46 +1072,81 @@ namespace FixVideoTimeLine
             _btnStart = new Button();
             _btnStart.Text = "开始编码";
             _btnStart.Font = _boldFont;
-            _btnStart.Location = new Point(436, 6);
-            _btnStart.Size = new Size(124, 34);
+            _btnStart.Size = new Size(112, 34);
             _btnStart.Click += delegate { OnStartQueue(); };
             bar.Controls.Add(_btnStart);
 
             _btnStop = new Button();
             _btnStop.Text = "停止编码";
-            _btnStop.Location = new Point(576, 6);
-            _btnStop.Size = new Size(124, 34);
+            _btnStop.Size = new Size(112, 34);
             _btnStop.Enabled = false;
             _btnStop.Click += delegate { OnStopQueue(); };
             bar.Controls.Add(_btnStop);
 
-            _lblBanner = new Label();
-            _lblBanner.Location = new Point(724, 6);
-            _lblBanner.Size = new Size(w - 724 - 224, 34);
-            _lblBanner.Font = _boldFont;
-            _lblBanner.TextAlign = ContentAlignment.MiddleLeft;
-            _lblBanner.AutoEllipsis = true;
-            _lblBanner.ForeColor = Color.FromArgb(0x1F, 0x4E, 0x79);
-            _lblBanner.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
-            bar.Controls.Add(_lblBanner);
-
             _btnSaveEdit = new Button();
             _btnSaveEdit.Text = "保存修改";
-            _btnSaveEdit.Location = new Point(w - 216, 7);
-            _btnSaveEdit.Size = new Size(100, 32);
+            _btnSaveEdit.Size = new Size(96, 32);
             _btnSaveEdit.Visible = false;
-            _btnSaveEdit.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             _btnSaveEdit.Click += delegate { OnSaveEdit(); };
             bar.Controls.Add(_btnSaveEdit);
 
             _btnCancelEdit = new Button();
             _btnCancelEdit.Text = "取消编辑";
-            _btnCancelEdit.Location = new Point(w - 108, 7);
-            _btnCancelEdit.Size = new Size(100, 32);
+            _btnCancelEdit.Size = new Size(96, 32);
             _btnCancelEdit.Visible = false;
-            _btnCancelEdit.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             _btnCancelEdit.Click += delegate { OnCancelEdit(); };
             bar.Controls.Add(_btnCancelEdit);
+
+            _lblBanner = new Label();
+            _lblBanner.Font = _boldFont;
+            _lblBanner.TextAlign = ContentAlignment.MiddleLeft;
+            _lblBanner.AutoEllipsis = true;
+            _lblBanner.ForeColor = Color.FromArgb(0x1F, 0x4E, 0x79);
+            bar.Controls.Add(_lblBanner);
+
+            bar.Resize += delegate { LayoutActionBar(); };
+            LayoutActionBar();
+        }
+
+        /// <summary>操作条重排：按钮组整体靠右集中（从右往左），提示横幅占左侧剩余宽度。</summary>
+        private void LayoutActionBar()
+        {
+            if (_actionBar == null || _btnAddQueue == null) return;
+            int right = _actionBar.ClientSize.Width - 8;
+            int gap = 8;
+            int x = right;
+            if (_btnCancelEdit.Visible)
+            {
+                x -= _btnCancelEdit.Width;
+                _btnCancelEdit.Location = new Point(x, 7);
+                x -= gap;
+            }
+            if (_btnSaveEdit.Visible)
+            {
+                x -= _btnSaveEdit.Width;
+                _btnSaveEdit.Location = new Point(x, 7);
+                x -= gap;
+            }
+            // 右侧按钮组：停止编码 ← 开始编码 ← 并发数 ← 加入队列
+            x -= _btnStop.Width;
+            _btnStop.Location = new Point(x, 6);
+            x -= gap;
+            x -= _btnStart.Width;
+            _btnStart.Location = new Point(x, 6);
+            x -= 14;
+            x -= _cmbConcurrency.Width;
+            _cmbConcurrency.Location = new Point(x, 10);
+            x -= 4;
+            x -= _lblConc.Width;
+            _lblConc.Location = new Point(x, 9);
+            x -= 10;
+            x -= _btnAddQueue.Width;
+            _btnAddQueue.Location = new Point(x, 6);
+            int bannerX = 10;
+            int bannerW = x - 10 - bannerX;
+            if (bannerW < 60) bannerW = 60;
+            _lblBanner.Location = new Point(bannerX, 6);
+            _lblBanner.Size = new Size(bannerW, 34);
         }
 
         // ---------- 表头尺寸自适应（保证任何 DPI 下各列表表头文字都完整显示） ----------
@@ -1123,20 +1275,24 @@ namespace FixVideoTimeLine
 
             var th = new Thread(delegate()
             {
+                // 能力探测在启动页已跑过并写入磁盘/内存缓存，这里命中缓存即可
+                GpuCapability cap = null;
+                try { cap = GpuCapabilityProbe.Get(ff); } catch { }
                 HardwareProbe hp;
                 try { hp = EncodeEngine.ProbeHardware(ff); }
                 catch { hp = new HardwareProbe(); }
-                Ui(delegate { OnHardwareProbeDone(gen, ff, hp); });
+                Ui(delegate { OnHardwareProbeDone(gen, ff, hp, cap); });
             });
             th.IsBackground = true;
             th.Start();
         }
 
-        private void OnHardwareProbeDone(int gen, string exe, HardwareProbe hp)
+        private void OnHardwareProbeDone(int gen, string exe, HardwareProbe hp, GpuCapability cap)
         {
             if (gen != _probeGen) return;
             _probing = false;
             _probe = hp;
+            _capability = cap;
             _probeExe = exe;
             _probeReady = true;
             if (!IsDisposed && !Disposing && hp != null)
@@ -1148,20 +1304,27 @@ namespace FixVideoTimeLine
             EncodeSettings s = ActiveSettingsForVideo();
             if (_editing && _editTask != null)
             {
+                EnsureDefaultHardware(_editTask.Settings);
                 ApplyRuntimeHardware(_editTask);
                 EncodePlanner.NormalizeTask(_editTask);
                 RefreshVideoDerivedUi(_editTask);
                 RefreshFileNote();
             }
-            else if (_draft != null)
+            else
             {
-                ApplyRuntimeHardware(_draft);
-                EncodePlanner.NormalizeTask(_draft);
-                RefreshVideoDerivedUi(_draft);
-                RefreshFileUiFromTask();
-                RefreshFileNote();
+                EnsureDefaultHardware(_settings);
+                if (_draft != null)
+                {
+                    EnsureDefaultHardware(_draft.Settings);
+                    ApplyRuntimeHardware(_draft);
+                    EncodePlanner.NormalizeTask(_draft);
+                    RefreshVideoDerivedUi(_draft);
+                    RefreshFileUiFromTask();
+                    RefreshFileNote();
+                }
             }
             RebuildHardwareCombo(s.VideoCodec, s.Hardware);
+            RebuildDecodeCombo();
             RefreshHwHint();
 
             if (_pendingStartAfterProbe && !_running && !_preparing && !_formClosing)
@@ -1262,9 +1425,15 @@ namespace FixVideoTimeLine
             _uiLoading = true;
             try
             {
-                _cmbCodec.SelectedIndex = s.VideoCodec == VideoCodecKind.H265 ? 1 : 0;
+                _cmbCodec.SelectedIndex = s.VideoCodec == VideoCodecKind.Copy ? 2
+                    : (s.VideoCodec == VideoCodecKind.H265 ? 1 : 0);
                 _cmbHwMode.SelectedIndex = s.UseHardware ? 1 : 0;
                 RebuildHardwareCombo(s.VideoCodec, s.Hardware);
+                RebuildDecodeCombo();
+                _cmbScaleMode.SelectedIndex = s.ScaleMode == ScaleModeKind.Cpu ? 1
+                    : (s.ScaleMode == ScaleModeKind.Gpu ? 2 : 0);
+                _cmbBitDepth.SelectedIndex = s.BitDepthMode == BitDepthKind.Eight ? 1
+                    : (s.BitDepthMode == BitDepthKind.Ten ? 2 : 0);
                 _cmbContainer.SelectedIndex = s.Container == EncodeContainer.Mkv ? 1 : 0;
 
                 int resIdx = 0;
@@ -1302,7 +1471,18 @@ namespace FixVideoTimeLine
                 RebuildPresetCombo(s.UseHardware, s.UseHardware ? s.PresetHardware : s.PresetSoftware);
             }
             finally { _uiLoading = false; }
+            RefreshCopyModeUi();
             RefreshHwHint();
+        }
+
+        /// <summary>探测完成后补全默认硬件编码器：配置为「未指定(None)」时写入该格式下首个可用编码器，
+        /// 避免之后被误判为「当前不可用」而回退软件；已明确配置但不可用的保持配置内容不变（按文档提示回退）。</summary>
+        private void EnsureDefaultHardware(EncodeSettings s)
+        {
+            if (s == null || !_probeReady || _probe == null) return;
+            if (s.Hardware != HardwareKind.None) return;
+            HardwareKind first = _probe.FirstAvailable(s.VideoCodec);
+            if (first != HardwareKind.None) s.Hardware = first;
         }
 
         private void RebuildHardwareCombo(VideoCodecKind codec, HardwareKind selected)
@@ -1332,6 +1512,69 @@ namespace FixVideoTimeLine
             finally { _uiLoading = prev; }
         }
 
+        /// <summary>硬件解码下拉只列出启动页实测通过的解码方式。</summary>
+        private void RebuildDecodeCombo()
+        {
+            if (_cmbDecode == null) return;
+            EncodeSettings s = _settings != null ? _settings : new EncodeSettings();
+            bool prev = _uiLoading;
+            _uiLoading = true;
+            try
+            {
+                _cmbDecode.Items.Clear();
+                _cmbDecode.Items.Add("自动（推荐）");
+                _cmbDecode.Items.Add("关闭（软件解码）");
+                if (_capability != null)
+                    for (int i = 0; i < _capability.Decoders.Count; i++)
+                        _cmbDecode.Items.Add(_capability.Decoders[i]);
+                int sel = 0;
+                if (s.DecodeMode == DecodeModeKind.Off) sel = 1;
+                else if (s.DecodeMode != DecodeModeKind.Auto)
+                {
+                    string nm = EncodePlanner.DecodeHwaccelName(s.DecodeMode);
+                    int idx = _cmbDecode.Items.IndexOf(nm);
+                    if (idx >= 0) sel = idx;
+                }
+                if (sel >= _cmbDecode.Items.Count) sel = 0;
+                _cmbDecode.SelectedIndex = sel;
+            }
+            finally { _uiLoading = prev; }
+        }
+
+        /// <summary>解码/缩放/位深三个下拉的变更：写回当前设置并重算提示与派生界面。</summary>
+        private void OnPipelineControlChanged()
+        {
+            if (_uiLoading) return;
+            EncodeSettings s = ActiveSettingsForVideo();
+            if (s == null) return;
+            int di = _cmbDecode != null ? _cmbDecode.SelectedIndex : 0;
+            DecodeModeKind dm = DecodeModeKind.Auto;
+            if (di == 1) dm = DecodeModeKind.Off;
+            else if (di > 1 && _cmbDecode != null)
+                dm = EncodePlanner.DecodeModeFromHwaccel(Convert.ToString(_cmbDecode.Items[di], CultureInfo.InvariantCulture));
+            s.DecodeMode = dm;
+            int si = _cmbScaleMode != null ? _cmbScaleMode.SelectedIndex : 0;
+            s.ScaleMode = si == 1 ? ScaleModeKind.Cpu : (si == 2 ? ScaleModeKind.Gpu : ScaleModeKind.Auto);
+            int bi = _cmbBitDepth != null ? _cmbBitDepth.SelectedIndex : 0;
+            s.BitDepthMode = bi == 1 ? BitDepthKind.Eight : (bi == 2 ? BitDepthKind.Ten : BitDepthKind.Auto);
+            if (_editing && _editTask != null)
+            {
+                EncodePlanner.NormalizeTask(_editTask);
+                RefreshVideoDerivedUi(_editTask);
+            }
+            else
+            {
+                _settings.Sanitize();
+                if (_draft != null)
+                {
+                    _draft.Settings = _settings.Clone();
+                    EncodePlanner.NormalizeTask(_draft);
+                    RefreshVideoDerivedUi(_draft);
+                }
+            }
+            RefreshHwHint();
+        }
+
         private void RebuildPresetCombo(bool hardware, string selected)
         {
             bool prev = _uiLoading;
@@ -1356,6 +1599,7 @@ namespace FixVideoTimeLine
                 _lblHwNote.Text = "尚未探测硬件编码器（未找到 FFmpeg）";
                 _lblHwNote.ForeColor = Color.FromArgb(0x55, 0x55, 0x55);
                 _lblVideoNote.Text = "运行编码需要 FFmpeg；可在启动页等待自动下载或开始编码时自动下载。";
+                FitVideoNoteHeight();
                 return;
             }
             if (!_probeReady || _probe == null)
@@ -1367,6 +1611,7 @@ namespace FixVideoTimeLine
                 else
                     _lblVideoNote.Text = "码率固定单遍 VBR（-b:v / -maxrate / -bufsize 2×）。当前配置组："
                         + _store.CurrentProfile + "；参数修改影响之后新加入队列的任务。";
+                FitVideoNoteHeight();
                 return;
             }
             _lblHwNote.Text = _probe.Describe(s.VideoCodec);
@@ -1388,6 +1633,23 @@ namespace FixVideoTimeLine
             else
                 _lblVideoNote.Text = "码率固定单遍 VBR（-b:v / -maxrate / -bufsize 2×）。当前配置组："
                     + _store.CurrentProfile + "；参数修改影响之后新加入队列的任务。";
+            // 界面显示的链路与命令构造共用同一个 PlanGpuPath，避免「显示是 GPU、实际跑 CPU」
+            EncodeTask activeForPath = ActiveTask();
+            if (activeForPath != null && _lblVideoNote != null)
+            {
+                GpuPathPlan gp = EncodePlanner.PlanGpuPath(activeForPath, _capability, !s.UseHardware);
+                string pix = activeForPath.SourceInfo != null ? activeForPath.SourceInfo.PixFmt : "";
+                string mode = s.VideoCodec == VideoCodecKind.Copy ? "不适用（视频流复制）"
+                    : (s.BitDepthMode == BitDepthKind.Auto
+                        ? "自动按源推荐（当前源 " + (string.IsNullOrEmpty(pix) ? "未知" : pix) + " → "
+                            + gp.BitDepth.ToString(CultureInfo.InvariantCulture) + "bit）"
+                        : "手动指定 " + gp.BitDepth.ToString(CultureInfo.InvariantCulture) + "bit");
+                // 三行固定内容：码率/配置说明、本次链路、位深推荐；位深独立成行不再挤压链路文字
+                _lblVideoNote.Text += "\r\n本次：" + gp.Describe;
+                if (!string.IsNullOrEmpty(gp.Warning)) _lblVideoNote.Text += "（" + gp.Warning + "）";
+                _lblVideoNote.Text += "\r\n位深：" + mode;
+            }
+            FitVideoNoteHeight();
         }
 
         private void LoadAllFromSettings()
@@ -1398,9 +1660,9 @@ namespace FixVideoTimeLine
             _uiLoading = true;
             try
             {
-                int cidx = _settings.Concurrency - 2;
+                int cidx = _settings.Concurrency - 1;
                 if (cidx < 0) cidx = 0;
-                if (cidx > 3) cidx = 3;
+                if (cidx > 4) cidx = 4;
                 _cmbConcurrency.SelectedIndex = cidx;
             }
             finally { _uiLoading = false; }
@@ -1455,12 +1717,33 @@ namespace FixVideoTimeLine
             return (r * 299 + g * 587 + b * 114) / 1000;
         }
 
+        /// <summary>视频流复制模式下禁用一切「需要重编码/重渲染」的参数控件。</summary>
+        private void RefreshCopyModeUi()
+        {
+            bool copy = _cmbCodec != null && _cmbCodec.SelectedIndex == 2;
+            var list = new List<Control>();
+            list.Add(_cmbHwMode);
+            list.Add(_cmbResolution); list.Add(_chkLockAspect);
+            list.Add(_cmbFps); list.Add(_cmbBitrate); list.Add(_cmbPreset);
+            list.Add(_cmbDecode); list.Add(_cmbScaleMode); list.Add(_cmbBitDepth);
+            for (int i = 0; i < list.Count; i++)
+                if (list[i] != null) list[i].Enabled = !copy;
+            // 硬件编码器下拉另由 RebuildHardwareCombo 管理「有可用项才启用」，copy 时强制禁用
+            if (_cmbHardware != null)
+                _cmbHardware.Enabled = !copy && _cmbHwMode != null
+                    && _cmbHwMode.SelectedIndex == 1 && _cmbHardware.Items.Count > 0;
+            if (_txtWidth != null) _txtWidth.Enabled = !copy && _cmbResolution.SelectedIndex == 4;
+            if (_txtHeight != null) _txtHeight.Enabled = !copy && _cmbResolution.SelectedIndex == 4;
+            if (_txtFps != null) _txtFps.Enabled = !copy && _cmbFps.SelectedIndex == 6;
+        }
+
         private void OnVideoControlChanged()
         {
             if (_uiLoading) return;
             EncodeSettings s = ActiveSettingsForVideo();
             // 编码格式
-            s.VideoCodec = _cmbCodec.SelectedIndex == 1 ? VideoCodecKind.H265 : VideoCodecKind.H264;
+            s.VideoCodec = _cmbCodec.SelectedIndex == 2 ? VideoCodecKind.Copy
+                : (_cmbCodec.SelectedIndex == 1 ? VideoCodecKind.H265 : VideoCodecKind.H264);
             s.UseHardware = _cmbHwMode.SelectedIndex == 1;
 
             // 硬件列表按新格式重建，并记录选择
@@ -1530,7 +1813,9 @@ namespace FixVideoTimeLine
             }
 
             s.Sanitize();
+            RefreshCopyModeUi();
             AfterActiveSettingsChanged(true);
+            RefreshCopyModeUi();
         }
 
         private void OnDimensionEdited(bool widthChanged)
@@ -1691,12 +1976,18 @@ namespace FixVideoTimeLine
             {
                 if (!_probe.IsAvailable(t.Settings.VideoCodec, t.Settings.Hardware))
                 {
-                    HardwareKind first = _probe.FirstAvailable(t.Settings.VideoCodec);
-                    if (t.Settings.Hardware == HardwareKind.None && first != HardwareKind.None)
-                        t.Settings.Hardware = first;
-                    string hwName = t.Settings.Hardware == HardwareKind.None ? "硬件" : EncodePlanner.HardwareLabel(t.Settings.Hardware);
-                    note = "硬件编码（" + EncodePlanner.VideoCodecLabel(t.Settings.VideoCodec) + " " + hwName + "）当前不可用，本次按软件编码执行";
-                    t.Settings.UseHardware = false;
+                    // 未指定具体编码器（None）时自动采用首个可用项，不误降级软件
+                    if (t.Settings.Hardware == HardwareKind.None)
+                    {
+                        HardwareKind first = _probe.FirstAvailable(t.Settings.VideoCodec);
+                        if (first != HardwareKind.None) t.Settings.Hardware = first;
+                    }
+                    if (!_probe.IsAvailable(t.Settings.VideoCodec, t.Settings.Hardware))
+                    {
+                        string hwName = t.Settings.Hardware == HardwareKind.None ? "硬件" : EncodePlanner.HardwareLabel(t.Settings.Hardware);
+                        note = "硬件编码（" + EncodePlanner.VideoCodecLabel(t.Settings.VideoCodec) + " " + hwName + "）当前不可用，本次按软件编码执行";
+                        t.Settings.UseHardware = false;
+                    }
                 }
             }
             else if (_probing && string.Equals(_probingExe, _ffmpeg, StringComparison.OrdinalIgnoreCase))
@@ -1739,6 +2030,8 @@ namespace FixVideoTimeLine
                 _cmbContainer.SelectedIndex = _draft.Settings.Container == EncodeContainer.Mkv ? 1 : 0;
                 _uiLoading = false;
             }
+            // 每次载入新文件都重算 GPU 链路/自动位深提示（与容器提示同步刷新）
+            RefreshHwHint();
         }
 
         private void RefreshFileNote()
@@ -1790,11 +2083,17 @@ namespace FixVideoTimeLine
                 dlg.Title = "选择要重编码的视频文件（可多选）";
                 dlg.Multiselect = true;
                 dlg.CheckFileExists = true;
-                string filter = "视频文件|";
                 var exts = new List<string>();
+                var filterParts = new List<string>();
                 for (int i = 0; i < AppConfig.VideoExt.Length; i++) exts.Add("*" + AppConfig.VideoExt[i]);
-                filter += string.Join(";", exts.ToArray()) + "|所有文件|*.*";
-                dlg.Filter = filter;
+                filterParts.Add("所有支持的视频|" + string.Join(";", exts.ToArray()));
+                for (int i = 0; i < AppConfig.VideoExt.Length; i++)
+                {
+                    string e = AppConfig.VideoExt[i];
+                    filterParts.Add(e.TrimStart('.').ToUpperInvariant() + " 视频 (*" + e + ")|*" + e);
+                }
+                filterParts.Add("所有文件|*.*");
+                dlg.Filter = string.Join("|", filterParts.ToArray());
                 if (dlg.ShowDialog(this) != DialogResult.OK) return;
                 var files = new List<string>();
                 int skippedOut = 0;
@@ -1992,12 +2291,17 @@ namespace FixVideoTimeLine
             string first = files[0];
             _previewInfo = info;
             _draft = EncodePlanner.CreateTask(first, info, _settings);
+            int autoSubDraft = SubtitleMatcher.AutoAttachSubtitles(_draft);
             ApplyRuntimeHardware(_draft);
             EncodePlanner.NormalizeTask(_draft);
             _draft.TargetPathManual = false;
             ApplyRuntimeHardware(_draft);
             EncodePlanner.NormalizeTask(_draft);
             LoadDraftIntoUi();
+            if (autoSubDraft > 0)
+                AppendLogLine(Color.FromArgb(0x1F, 0x6F, 0x3F),
+                    "已自动匹配同目录字幕 " + autoSubDraft.ToString(CultureInfo.InvariantCulture) + " 个（"
+                    + (_draft.Settings.DefaultSubtitleMode == SubtitleMode.Soft ? "MKV 软字幕" : "烧录") + "）");
         }
 
         private void ClearPreview()
@@ -2024,6 +2328,8 @@ namespace FixVideoTimeLine
             _lblAudioHint.Text = "请先在「文件」页选择源文件，再设置音轨（每个任务独立）。";
             RefreshSubModePanels();
             LoadVideoUiFromSettings(_settings);
+            // 清空预览后按全局配置重算容器提示/锁定态，避免残留上一个文件的提示
+            RefreshVideoDerivedUi(null);
             RefreshHwHint();
         }
 
@@ -2077,6 +2383,8 @@ namespace FixVideoTimeLine
             finally { _uiLoading = false; }
 
             LoadVideoUiFromSettings(t.Settings);
+            // 按当前任务重算容器提示/锁定态与下拉使能（每次载入新文件都必须刷新，避免沿用上一个文件的提示）
+            RefreshVideoDerivedUi(t);
             RefreshFileUiFromTask();
             LoadAudioGrid(t);
             LoadSubtitleUiFromTask(t);
@@ -2164,7 +2472,8 @@ namespace FixVideoTimeLine
 
         private void OnAddToQueue()
         {
-            if (_running || _preparing) { MessageBox.Show(this, "队列正在执行中，请等待结束或先停止。", AppConfig.EncodeFeatureName); return; }
+            // 运行中允许继续加队列（自动续跑）；FFmpeg 下载/准备中仍禁止
+            if (_preparing) { MessageBox.Show(this, "正在准备 FFmpeg，请稍候。", AppConfig.EncodeFeatureName); return; }
             if (_editing) { MessageBox.Show(this, "正在编辑队列任务，请先保存或取消编辑。", AppConfig.EncodeFeatureName); return; }
             if (_busyIo) { MessageBox.Show(this, "正在读取媒体信息或扫描文件夹，请稍候。", AppConfig.EncodeFeatureName); return; }
             if (_pendingFiles.Count == 0)
@@ -2209,6 +2518,7 @@ namespace FixVideoTimeLine
             EncodeTask draftSnapshot = _draft != null ? _draft.Clone() : null;
             string probeExe = ff;
             _busyIo = true;
+            UpdateQueueButtons();
             _ioStop = false;
             int seq = ++_ioSeq;
             _lblPendingInfo.ForeColor = Color.FromArgb(0x1F, 0x4E, 0x79);
@@ -2266,12 +2576,27 @@ namespace FixVideoTimeLine
             th.Start();
         }
 
+        /// <summary>入队结果落地窗口：期间禁止动态队列误判「队列取空」提前收尾。</summary>
         private void OnQueueAddProbed(int seq, List<string> paths, List<MediaInfo> infos,
             EncodeTask draftSnapshot, EncodeSettings settingsSnapshot,
             int failedProbe, int dupSkipped, Exception err)
         {
             if (seq != _ioSeq) return;
+            _appending = true;
+            try
+            {
+                OnQueueAddProbedCore(seq, paths, infos, draftSnapshot, settingsSnapshot,
+                    failedProbe, dupSkipped, err);
+            }
+            finally { _appending = false; }
+        }
+
+        private void OnQueueAddProbedCore(int seq, List<string> paths, List<MediaInfo> infos,
+            EncodeTask draftSnapshot, EncodeSettings settingsSnapshot,
+            int failedProbe, int dupSkipped, Exception err)
+        {
             _busyIo = false;
+            UpdateQueueButtons();
             if (_formClosing || IsDisposed || Disposing) return;
             if (err != null)
             {
@@ -2294,6 +2619,7 @@ namespace FixVideoTimeLine
             try
             {
                 var newItems = new List<QueuedItem>();
+                int autoSubCount = 0;
                 for (int i = 0; i < paths.Count; i++)
                 {
                     string file = paths[i];
@@ -2308,6 +2634,7 @@ namespace FixVideoTimeLine
                     {
                         if (info == null || !info.Probed) continue;
                         task = EncodePlanner.CreateTask(file, info, settingsSnapshot.Clone());
+                        autoSubCount += SubtitleMatcher.AutoAttachSubtitles(task);
                     }
                     if (task.SourceInfo == null || !task.SourceInfo.Probed) continue;
                     ApplyRuntimeHardware(task);
@@ -2316,7 +2643,8 @@ namespace FixVideoTimeLine
                     EncodePlanner.NormalizeTask(task);
                     var qi = new QueuedItem();
                     qi.Task = task;
-                    qi.Status = "等待中";
+                    qi.State = QueueItemState.NotStarted;
+                    qi.Status = "未开始";
                     qi.Progress = 0;
                     newItems.Add(qi);
                 }
@@ -2325,11 +2653,16 @@ namespace FixVideoTimeLine
                     MessageBox.Show(this, "没有可加入队列的有效任务（媒体信息探测失败）。", AppConfig.EncodeFeatureName);
                     return;
                 }
+                int startIdx = _queue.Count;
                 _queue.AddRange(newItems);
+                AppendRunItems(newItems, startIdx);
                 ClearPreview();
                 RefreshQueueList();
                 AppendLogLine(Color.FromArgb(0x1F, 0x6F, 0x3F),
                     "已加入队列：" + newItems.Count.ToString(CultureInfo.InvariantCulture) + " 个视频");
+                if (autoSubCount > 0)
+                    AppendLogLine(Color.FromArgb(0x1F, 0x6F, 0x3F),
+                        "已自动匹配同目录字幕 " + autoSubCount.ToString(CultureInfo.InvariantCulture) + " 个");
                 if (dupSkipped > 0)
                     AppendLogLine(Color.FromArgb(0x66, 0x66, 0x66),
                         "已跳过重复源文件：" + dupSkipped.ToString(CultureInfo.InvariantCulture) + " 个");
@@ -2639,9 +2972,8 @@ namespace FixVideoTimeLine
                 if (sel >= 0) _cmbBurnEmbedded.SelectedIndex = sel;
                 else if (_cmbBurnEmbedded.Items.Count > 0) _cmbBurnEmbedded.SelectedIndex = 0;
                 LoadSubtitleStyleUi(t.Settings.SubtitleStyle);
-                }
+            }
             finally { _uiLoading = false; }
-            LoadSubtitleStyleUi(t.Settings.SubtitleStyle);
             RefreshSubModePanels();
             LoadSoftGrid(t);
         }
@@ -2661,6 +2993,26 @@ namespace FixVideoTimeLine
             RefreshSubModePanels();
         }
 
+        private static bool IsAssSubtitlePath(string path)
+        {
+            string ext = "";
+            try { ext = Path.GetExtension(path ?? "").ToLowerInvariant(); } catch { }
+            return ext == ".ass" || ext == ".ssa";
+        }
+
+        /// <summary>当前烧录对象是否为 ASS/SSA（外部字幕看扩展名；内嵌轨看选中轨编码）。</summary>
+        private bool ActiveBurnIsAss()
+        {
+            EncodeTask t = ActiveTask();
+            if (t == null || t.Settings == null || t.Settings.DefaultSubtitleMode != SubtitleMode.Burn) return false;
+            if (t.BurnSourceKind == SubKind.External) return IsAssSubtitlePath(t.BurnExternalPath);
+            string codec = "";
+            if (t.SourceInfo != null && t.BurnEmbeddedIndex >= 0 && t.BurnEmbeddedIndex < t.SourceInfo.Subtitles.Count)
+                codec = t.SourceInfo.Subtitles[t.BurnEmbeddedIndex].Codec ?? "";
+            codec = codec.ToLowerInvariant();
+            return codec == "ass" || codec == "ssa";
+        }
+
         private void RefreshSubModePanels()
         {
             EncodeTask t = ActiveTask();
@@ -2668,9 +3020,16 @@ namespace FixVideoTimeLine
                 : IndexToSubMode(_cmbSubMode.SelectedIndex);
             _grpBurn.Visible = mode == SubtitleMode.Burn;
             _grpSoft.Visible = mode == SubtitleMode.Soft;
+            bool ass = mode == SubtitleMode.Burn && ActiveBurnIsAss();
+            if (_pnlSrtStyle != null) _pnlSrtStyle.Visible = !ass;
+            if (_lblAssNote != null) _lblAssNote.Visible = ass;
+            // ASS/SSA 不需要 SRT 样式区，分组收短，避免下方留大片空白
+            _grpBurn.Height = ass ? 196 : 368;
             if (mode == SubtitleMode.Burn)
             {
-                _lblSubNote.Text = "烧录会把字幕画进画面（需要重编码）；ASS 用文件自带样式，SRT 用下方样式。";
+                _lblSubNote.Text = ass
+                    ? "烧录会把字幕画进画面（需要重编码）；当前 ASS/SSA 使用文件自带样式。"
+                    : "烧录会把字幕画进画面（需要重编码）；SRT 使用下方样式参数。";
                 _lblSubNote.ForeColor = Color.FromArgb(0x55, 0x55, 0x55);
             }
             else if (mode == SubtitleMode.Soft)
@@ -2688,6 +3047,17 @@ namespace FixVideoTimeLine
         private void OnSubModeChanged()
         {
             if (_uiLoading) return;
+            // 视频流复制不重新编码，烧录（需重渲染）不可用
+            if (_cmbSubMode.SelectedIndex == 1 && ActiveSettingsForVideo() != null
+                && ActiveSettingsForVideo().VideoCodec == VideoCodecKind.Copy)
+            {
+                _uiLoading = true;
+                _cmbSubMode.SelectedIndex = SubModeToIndex(ActiveSettingsForVideo().DefaultSubtitleMode);
+                _uiLoading = false;
+                MessageBox.Show(this, "视频流复制不重新编码，不能烧录字幕；可选「不处理」或「MKV 软字幕」。",
+                    AppConfig.EncodeFeatureName);
+                return;
+            }
             SubtitleMode mode = IndexToSubMode(_cmbSubMode.SelectedIndex);
             if (_editing)
             {
@@ -2750,7 +3120,7 @@ namespace FixVideoTimeLine
             using (var dlg = new OpenFileDialog())
             {
                 dlg.Title = "选择要烧录的字幕文件";
-                dlg.Filter = "字幕文件|*.ass;*.ssa;*.srt|所有文件|*.*";
+                dlg.Filter = AppConfig.SubtitleFileFilter;
                 dlg.CheckFileExists = true;
                 if (dlg.ShowDialog(this) != DialogResult.OK) return;
                 t.BurnSourceKind = SubKind.External;
@@ -2925,7 +3295,7 @@ namespace FixVideoTimeLine
             {
                 dlg.Title = "选择要封装的字幕文件（可多选）";
                 dlg.Multiselect = true;
-                dlg.Filter = "字幕文件|*.ass;*.ssa;*.srt|所有文件|*.*";
+                dlg.Filter = AppConfig.SubtitleFileFilter;
                 dlg.CheckFileExists = true;
                 if (dlg.ShowDialog(this) != DialogResult.OK) return;
                 for (int i = 0; i < dlg.FileNames.Length; i++)
@@ -3177,26 +3547,226 @@ namespace FixVideoTimeLine
         private void OnConcurrencyChanged()
         {
             if (_uiLoading) return;
-            int v = _cmbConcurrency.SelectedIndex + 2;
-            if (_running || _preparing)
+            int v = _cmbConcurrency.SelectedIndex + 1;
+            if (_preparing)
             {
-                // 运行中不改变本次并发：恢复显示并提示
                 _uiLoading = true;
-                _cmbConcurrency.SelectedIndex = Math.Min(3, Math.Max(0, _concurrency - 2));
+                _cmbConcurrency.SelectedIndex = Math.Min(4, Math.Max(0, _concurrency - 1));
                 _uiLoading = false;
-                AppendLogLine(Color.FromArgb(0xB0, 0x50, 0x00), "运行中不能修改并发数，停止后再改。");
                 return;
+            }
+            if (_running)
+            {
+                // 动态队列支持运行中调整并发：只改活跃许可数，不动正在执行的任务
+                _runConcurrency = Math.Min(5, Math.Max(1, v));
+                AppendLogLine(Color.FromArgb(0x1F, 0x6F, 0x3F),
+                    "运行中并发数已调整为 " + _runConcurrency.ToString(CultureInfo.InvariantCulture));
             }
             _concurrency = v;
             _settings.Concurrency = v;
             _uiLoading = true;
-            _cmbConcurrency.SelectedIndex = Math.Min(3, Math.Max(0, v - 2));
+            _cmbConcurrency.SelectedIndex = Math.Min(4, Math.Max(0, v - 1));
             _uiLoading = false;
             // 并发数改动立即反映到工作展示区的槽位数量
             UpdateWorkSlots();
         }
 
         // ======================= 队列 =======================
+        // ---------------- 队列手工保存 / 读取 / 清除（queue.xml） ----------------
+
+        private List<QueueSnapshotItem> SnapshotQueue()
+        {
+            var list = new List<QueueSnapshotItem>();
+            for (int i = 0; i < _queue.Count; i++)
+            {
+                var it = new QueueSnapshotItem();
+                it.State = _queue[i].State;
+                it.Progress = _queue[i].Progress;
+                it.DoneSuffix = _queue[i].DoneSuffix;
+                it.Task = _queue[i].Task != null ? _queue[i].Task.Clone() : null;
+                list.Add(it);
+            }
+            return list;
+        }
+
+        private int CountUnfinished()
+        {
+            int n = 0;
+            for (int i = 0; i < _queue.Count; i++)
+                if (_queue[i].State != QueueItemState.Done && _queue[i].State != QueueItemState.Skipped) n++;
+            return n;
+        }
+
+        private void OnSaveQueue()
+        {
+            if (_preparing || _busyIo)
+            {
+                MessageBox.Show(this, "正在准备 FFmpeg 或读取媒体信息，请稍候再保存队列。", AppConfig.EncodeFeatureName);
+                return;
+            }
+            if (_queue.Count == 0)
+            {
+                MessageBox.Show(this, "队列为空，无需保存。", AppConfig.EncodeFeatureName);
+                return;
+            }
+            try
+            {
+                QueueXml.Save(_queuePath, SnapshotQueue(), AppConfig.AppVer);
+                int n = _queue.Count;
+                int un = CountUnfinished();
+                AppendLogLine(Color.FromArgb(0x1F, 0x6F, 0x3F),
+                    "已保存队列：" + n.ToString(CultureInfo.InvariantCulture) + " 个任务（未完成 "
+                    + un.ToString(CultureInfo.InvariantCulture) + " 个）→ " + _queuePath);
+                MessageBox.Show(this,
+                    "已保存队列：" + n.ToString(CultureInfo.InvariantCulture) + " 个任务（未完成 "
+                    + un.ToString(CultureInfo.InvariantCulture) + " 个）。\r\n位置：" + _queuePath,
+                    AppConfig.EncodeFeatureName);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "保存队列失败：" + ex.Message, AppConfig.EncodeFeatureName);
+            }
+        }
+
+        private void OnLoadQueue()
+        {
+            if (_running || _preparing || _editing || _busyIo)
+            {
+                MessageBox.Show(this, "队列正在执行、编辑或导入中，不能读取队列。", AppConfig.EncodeFeatureName);
+                return;
+            }
+            if (!File.Exists(_queuePath))
+            {
+                MessageBox.Show(this, "队列文件不存在：" + _queuePath, AppConfig.EncodeFeatureName);
+                return;
+            }
+            if (_queue.Count > 0)
+            {
+                if (MessageBox.Show(this,
+                    "读取队列将替换当前队列的 " + _queue.Count.ToString(CultureInfo.InvariantCulture)
+                    + " 个任务，确定继续吗？", AppConfig.EncodeFeatureName,
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+            }
+            int bad = 0;
+            List<QueueSnapshotItem> items;
+            try { items = QueueXml.Load(_queuePath, out bad); }
+            catch
+            {
+                MessageBox.Show(this, "队列文件损坏或格式不正确，读取失败。", AppConfig.EncodeFeatureName);
+                return;
+            }
+            if (items.Count == 0)
+            {
+                MessageBox.Show(this, "队列文件里没有可恢复的任务（跳过失效/损坏 "
+                    + bad.ToString(CultureInfo.InvariantCulture) + " 个）。", AppConfig.EncodeFeatureName);
+                return;
+            }
+            _queue.Clear();
+            var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int dup = 0;
+            for (int i = 0; i < items.Count; i++)
+            {
+                QueueSnapshotItem it = items[i];
+                string k = EncodePlanner.SourceKey(it.Task.SourcePath);
+                if (k.Length == 0 || !keys.Add(k)) { dup++; continue; }
+                EncodeTask t = it.Task;
+                t.Capability = _capability;
+                t.Settings.Sanitize();
+                EncodePlanner.NormalizeTask(t);
+                var qi = new QueuedItem();
+                qi.Task = t;
+                qi.State = it.State;
+                qi.Progress = it.Progress;
+                qi.DoneSuffix = it.DoneSuffix ?? "";
+                qi.Status = StateStatusText(qi.State, qi.Progress, qi.DoneSuffix);
+                _queue.Add(qi);
+            }
+            RefreshQueueList();
+            UpdateBanner();
+            int n = _queue.Count;
+            int un = CountUnfinished();
+            string msg = "已读取队列：" + n.ToString(CultureInfo.InvariantCulture) + " 个任务（未完成 "
+                + un.ToString(CultureInfo.InvariantCulture) + " 个）";
+            int skip = bad + dup;
+            if (skip > 0) msg += "，跳过失效/重复 " + skip.ToString(CultureInfo.InvariantCulture) + " 个";
+            AppendLogLine(Color.FromArgb(0x1F, 0x6F, 0x3F), msg + " ← " + _queuePath);
+            MessageBox.Show(this, msg + "。", AppConfig.EncodeFeatureName);
+        }
+
+        private void OnClearQueue()
+        {
+            if (_running || _preparing || _editing || _busyIo)
+            {
+                MessageBox.Show(this, "队列中有执行中任务或正在导入，不能清除队列。", AppConfig.EncodeFeatureName);
+                return;
+            }
+            if (_queue.Count == 0) return;
+            int n = _queue.Count;
+            if (MessageBox.Show(this,
+                "确定清空当前队列的 " + n.ToString(CultureInfo.InvariantCulture)
+                + " 个任务吗？（队列文件保留，可用「读取队列」恢复）",
+                AppConfig.EncodeFeatureName, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+            _queue.Clear();
+            RefreshQueueList();
+            UpdateBanner();
+            AppendLogLine(Color.FromArgb(0xB0, 0x50, 0x00),
+                "已清空队列：" + n.ToString(CultureInfo.InvariantCulture) + " 个任务（队列文件保留）");
+        }
+
+
+        /// <summary>队列项悬停详细提示（多行：路径、输出、参数摘要、音轨/字幕、容器提示、状态）。</summary>
+        private string BuildQueueTooltip(QueuedItem q, int index)
+        {
+            if (q == null || q.Task == null) return "";
+            EncodeTask t = q.Task;
+            var sb = new StringBuilder();
+            sb.Append("队列 #").Append((index + 1).ToString(CultureInfo.InvariantCulture)).Append("　状态：").Append(q.Status ?? "");
+            sb.Append("\r\n源文件：").Append(t.SourcePath ?? "");
+            sb.Append("\r\n输出：").Append(t.EffectiveTargetPath ?? "");
+            sb.Append("\r\n参数：").Append(EncodePlanner.TaskSummaryLine(t));
+            if (t.Settings != null)
+            {
+                string hw = t.Settings.UseHardware ? EncodePlanner.HardwareLabel(t.Settings.Hardware) : "软件";
+                string preset = t.Settings.UseHardware ? t.Settings.PresetHardware : t.Settings.PresetSoftware;
+                sb.Append("\r\n编码：").Append(EncodePlanner.VideoCodecLabel(t.Settings.VideoCodec)).Append(" · ").Append(hw)
+                    .Append(" · 预设 ").Append(preset ?? "")
+                    .Append(" · ").Append(EncodePlanner.ResolutionLabel(t.Settings.ResolutionMode));
+                if (t.Settings.Fps > 0) sb.Append(" · ").Append(t.Settings.Fps.ToString("0.###", CultureInfo.InvariantCulture)).Append(" fps");
+                sb.Append(" · ").Append(EncodePlanner.KbpsLabel(t.Settings.BitrateKbps));
+            }
+            int audio = EncodePlanner.KeptAudioCount(t);
+            sb.Append("\r\n音轨：保留 ").Append(audio.ToString(CultureInfo.InvariantCulture)).Append(" 条");
+            if (t.AudioTracks != null && t.AudioTracks.Count > 0)
+            {
+                sb.Append("（源共 ").Append(t.AudioTracks.Count.ToString(CultureInfo.InvariantCulture)).Append(" 条");
+                for (int i = 0; i < t.AudioTracks.Count; i++)
+                {
+                    AudioTrackPlan a = t.AudioTracks[i];
+                    if (a.Keep && Math.Abs(a.OffsetSeconds) > 0.0005)
+                        sb.Append("；").Append(a.DisplayName ?? ("音轨" + (i + 1).ToString(CultureInfo.InvariantCulture)))
+                            .Append(" 偏移 ").Append(a.OffsetSeconds.ToString("0.###", CultureInfo.InvariantCulture)).Append("s");
+                }
+                sb.Append("）");
+            }
+            sb.Append("\r\n字幕：").Append(EncodePlanner.SubtitleModeLabel(t.Settings != null ? t.Settings.DefaultSubtitleMode : SubtitleMode.None));
+            if (t.Settings != null && t.Settings.DefaultSubtitleMode == SubtitleMode.Burn)
+            {
+                if (t.BurnSourceKind == SubKind.External)
+                {
+                    if (!string.IsNullOrEmpty(t.BurnExternalPath)) sb.Append(" · ").Append(Path.GetFileName(t.BurnExternalPath));
+                }
+                else if (t.BurnEmbeddedIndex >= 0) sb.Append(" · 内嵌轨 ").Append((t.BurnEmbeddedIndex + 1).ToString(CultureInfo.InvariantCulture));
+            }
+            if (!string.IsNullOrEmpty(t.ContainerNote)) sb.Append("\r\n提示：").Append(t.ContainerNote);
+            if (!string.IsNullOrEmpty(t.NormalizeWarning)) sb.Append("\r\n警告：").Append(t.NormalizeWarning);
+            if (!string.IsNullOrEmpty(t.HardwareNote)) sb.Append("\r\n硬件：").Append(t.HardwareNote);
+            // 实际链路与位深（与命令构造共用 PlanGpuPath）
+            GpuPathPlan gp = EncodePlanner.PlanGpuPath(t, _capability,
+                t.Settings == null || !t.Settings.UseHardware);
+            sb.Append("\r\n链路：").Append(gp.Describe);
+            if (!string.IsNullOrEmpty(gp.Warning)) sb.Append("\r\n降级：").Append(gp.Warning);
+            return sb.ToString();
+        }
 
         private void RefreshQueueList()
         {
@@ -3213,11 +3783,36 @@ namespace FixVideoTimeLine
                     it.SubItems.Add(Path.GetFileName(q.Task.SourcePath));
                     it.SubItems.Add(EncodePlanner.TaskSummaryLine(q.Task));
                     it.SubItems.Add(q.Status);
-                    it.ToolTipText = q.Task.SourcePath + " → " + q.Task.EffectiveTargetPath;
+                    it.ToolTipText = BuildQueueTooltip(q, i);
                     _lvQueue.Items.Add(it);
                 }
             }
             finally { _lvQueue.EndUpdate(); }
+            UpdateQueueButtons();
+        }
+
+        private static string StateStatusText(QueueItemState state, int progress, string doneSuffix)
+        {
+            if (state == QueueItemState.Encoding)
+                return "编码中 " + progress.ToString(CultureInfo.InvariantCulture) + "%";
+            if (state == QueueItemState.Done)
+                return "完成" + (string.IsNullOrEmpty(doneSuffix) ? "" : " " + doneSuffix);
+            if (state == QueueItemState.Failed) return "失败";
+            if (state == QueueItemState.Skipped) return "跳过：已存在";
+            if (state == QueueItemState.Stopped) return "已停止";
+            return "未开始";
+        }
+
+        /// <summary>状态迁移唯一入口：标记位 + 显示文本 + 列表/tooltip 刷新。</summary>
+        private void SetQueueState(int qi, QueueItemState state, int progress, string doneSuffix)
+        {
+            if (qi < 0 || qi >= _queue.Count) return;
+            QueuedItem it = _queue[qi];
+            it.State = state;
+            it.Progress = progress;
+            if (doneSuffix != null) it.DoneSuffix = doneSuffix;
+            it.Status = StateStatusText(state, progress, it.DoneSuffix);
+            UpdateQueueRowStatus(qi);
         }
 
         private void UpdateQueueRowStatus(int idx)
@@ -3229,6 +3824,7 @@ namespace FixVideoTimeLine
                 string s = _queue[idx].Status;
                 if (_lvQueue.Items[idx].SubItems.Count > 3)
                     _lvQueue.Items[idx].SubItems[3].Text = s;
+                _lvQueue.Items[idx].ToolTipText = BuildQueueTooltip(_queue[idx], idx);
             });
         }
 
@@ -3250,6 +3846,7 @@ namespace FixVideoTimeLine
         /// <summary>统一刷新操作条提示：编辑提示不会被停止/下载提示覆盖丢失。</summary>
         private void UpdateBanner()
         {
+            UpdateQueueButtons();
             if (_lblBanner == null) return;
             if (_stoppingUi)
             {
@@ -3274,16 +3871,16 @@ namespace FixVideoTimeLine
             if (idx < 0 || idx >= _queue.Count) return;
             if (_running)
             {
-                // 运行中只允许编辑排队中（等待中）的任务；正在编码的任务不可编辑
-                string st = _queue[idx].Status ?? "";
-                if (st.StartsWith("编码中", StringComparison.Ordinal))
+                // 运行中只允许编辑「未开始」的任务；正在编码/已完成的任务不可编辑
+                QueueItemState qs = _queue[idx].State;
+                if (qs == QueueItemState.Encoding)
                 {
                     MessageBox.Show(this, "该任务正在编码中，不能编辑。", AppConfig.EncodeFeatureName);
                     return;
                 }
-                if (st != "等待中")
+                if (qs != QueueItemState.NotStarted)
                 {
-                    MessageBox.Show(this, "运行中只能编辑排队中（等待中）的任务。", AppConfig.EncodeFeatureName);
+                    MessageBox.Show(this, "运行中只能编辑排队中（未开始）的任务。", AppConfig.EncodeFeatureName);
                     return;
                 }
             }
@@ -3294,6 +3891,7 @@ namespace FixVideoTimeLine
             UpdateBanner();
             _btnSaveEdit.Visible = true;
             _btnCancelEdit.Visible = true;
+            LayoutActionBar();
             _tabs.SelectedIndex = 0;
             LoadTaskIntoUi(_editTask, true);
         }
@@ -3322,9 +3920,8 @@ namespace FixVideoTimeLine
                     }
                 }
                 encodingNow = _editIndex >= 0 && _editIndex < _queue.Count
-                    && _queue[_editIndex].Status != null
-                    && _queue[_editIndex].Status.StartsWith("编码中", StringComparison.Ordinal);
-                if (encodingNow || (targetRun != null && targetRun.Started))
+                    && _queue[_editIndex].State == QueueItemState.Encoding;
+                if (encodingNow || (targetRun != null && targetRun.Claimed))
                 {
                     MessageBox.Show(this, "该任务已开始编码，无法保存修改。", AppConfig.EncodeFeatureName);
                     return;
@@ -3347,7 +3944,6 @@ namespace FixVideoTimeLine
             bool rejected = false;
             string rejectMsg = "";
             bool skipNow = false;
-            string skipReason = "";
             lock (_taskGate)
             {
                 if (_editIndex >= 0 && _editIndex < _queue.Count)
@@ -3361,9 +3957,8 @@ namespace FixVideoTimeLine
                             if (_runItems[i].QueueIndex == _editIndex) { targetRun = _runItems[i]; break; }
                         }
                     }
-                    bool encoding = _queue[_editIndex].Status != null
-                        && _queue[_editIndex].Status.StartsWith("编码中", StringComparison.Ordinal);
-                    if (_running && (encoding || (targetRun != null && targetRun.Started)))
+                    bool encoding = _queue[_editIndex].State == QueueItemState.Encoding;
+                    if (_running && (encoding || (targetRun != null && targetRun.Claimed)))
                     {
                         rejected = true;
                         rejectMsg = "该任务已开始编码，无法保存修改。";
@@ -3429,7 +4024,6 @@ namespace FixVideoTimeLine
                                 if (_editTask.SkipIfExists && File.Exists(desired))
                                 {
                                     skipNow = true;
-                                    skipReason = "跳过：已存在";
                                 }
                                 else
                                 {
@@ -3444,25 +4038,15 @@ namespace FixVideoTimeLine
                             if (skipNow)
                             {
                                 _queue[_editIndex].Task = _editTask.Clone();
-                                _queue[_editIndex].Status = skipReason;
-                                _queue[_editIndex].Progress = 0;
-                                if (targetRun != null)
-                                {
-                                    targetRun.Task = _editTask.Clone();
-                                    targetRun.Skipped = true;
-                                }
+                                SetQueueState(_editIndex, QueueItemState.Skipped, 0, "");
+                                if (targetRun != null) targetRun.Task = _editTask.Clone();
                             }
                             else
                             {
                                 EncodeTask saved = _editTask.Clone();
                                 _queue[_editIndex].Task = saved;
-                                _queue[_editIndex].Status = "等待中";
-                                _queue[_editIndex].Progress = 0;
-                                if (targetRun != null)
-                                {
-                                    targetRun.Task = saved.Clone();
-                                    targetRun.Skipped = false;
-                                }
+                                SetQueueState(_editIndex, QueueItemState.NotStarted, 0, "");
+                                if (targetRun != null) targetRun.Task = saved.Clone();
                             }
                         }
                     }
@@ -3492,6 +4076,7 @@ namespace FixVideoTimeLine
             UpdateBanner();
             _btnSaveEdit.Visible = false;
             _btnCancelEdit.Visible = false;
+            LayoutActionBar();
             LoadAllFromSettings();
             if (_draft != null) LoadDraftIntoUi(); else ClearPreview();
         }
@@ -3529,7 +4114,8 @@ namespace FixVideoTimeLine
         /// <summary>把文件/文件夹直接拖进队列区：后台扫描 + 探测媒体信息，按当前参数快照入队。</summary>
         private void OnQueueDrop(DragEventArgs e)
         {
-            if (_running || _preparing) { MessageBox.Show(this, "队列正在执行中，请等待结束或先停止。", AppConfig.EncodeFeatureName); return; }
+            // 运行中允许拖入文件自动续跑；FFmpeg 下载/准备中仍禁止
+            if (_preparing) { MessageBox.Show(this, "正在准备 FFmpeg，请稍候。", AppConfig.EncodeFeatureName); return; }
             if (_editing) { MessageBox.Show(this, "正在编辑队列任务，请先保存或取消编辑。", AppConfig.EncodeFeatureName); return; }
             if (_busyIo) { MessageBox.Show(this, "正在读取媒体信息或扫描文件夹，请稍候。", AppConfig.EncodeFeatureName); return; }
             if (e.Data == null || !e.Data.GetDataPresent(DataFormats.FileDrop)) return;
@@ -3548,6 +4134,7 @@ namespace FixVideoTimeLine
         {
             EncodeSettings settingsSnapshot = _settings.Clone();
             _busyIo = true;
+            UpdateQueueButtons();
             _ioStop = false;
             int seq = ++_ioSeq;
             _lblPendingInfo.ForeColor = Color.FromArgb(0x1F, 0x4E, 0x79);
@@ -3654,7 +4241,19 @@ namespace FixVideoTimeLine
             EncodeSettings settingsSnapshot, int failedProbe, int skippedDup, int skippedOut, Exception err)
         {
             if (seq != _ioSeq) return;
+            _appending = true;
+            try
+            {
+                OnDropImportDoneCore(seq, paths, infos, settingsSnapshot, failedProbe, skippedDup, skippedOut, err);
+            }
+            finally { _appending = false; }
+        }
+
+        private void OnDropImportDoneCore(int seq, List<string> paths, List<MediaInfo> infos,
+            EncodeSettings settingsSnapshot, int failedProbe, int skippedDup, int skippedOut, Exception err)
+        {
             _busyIo = false;
+            UpdateQueueButtons();
             if (_formClosing || IsDisposed || Disposing) return;
             if (err != null)
             {
@@ -3670,11 +4269,13 @@ namespace FixVideoTimeLine
             try
             {
                 var newItems = new List<QueuedItem>();
+                int autoSubDrop = 0;
                 for (int i = 0; i < paths.Count; i++)
                 {
                     MediaInfo info = infos[i];
                     if (info == null || !info.Probed) continue;
                     EncodeTask task = EncodePlanner.CreateTask(paths[i], info, settingsSnapshot.Clone());
+                    autoSubDrop += SubtitleMatcher.AutoAttachSubtitles(task);
                     ApplyRuntimeHardware(task);
                     EncodePlanner.NormalizeTask(task);
                     ApplyRuntimeHardware(task);
@@ -3682,7 +4283,8 @@ namespace FixVideoTimeLine
                     if (task.SourceInfo == null || !task.SourceInfo.Probed) continue;
                     var qi = new QueuedItem();
                     qi.Task = task;
-                    qi.Status = "等待中";
+                    qi.State = QueueItemState.NotStarted;
+                    qi.Status = "未开始";
                     qi.Progress = 0;
                     newItems.Add(qi);
                 }
@@ -3691,11 +4293,16 @@ namespace FixVideoTimeLine
                     MessageBox.Show(this, "拖入内容没有可加入队列的有效视频。", AppConfig.EncodeFeatureName);
                     return;
                 }
+                int startIdx = _queue.Count;
                 _queue.AddRange(newItems);
+                AppendRunItems(newItems, startIdx);
                 ClearPreview();
                 RefreshQueueList();
                 AppendLogLine(Color.FromArgb(0x1F, 0x6F, 0x3F),
                     "拖入加入队列：" + newItems.Count.ToString(CultureInfo.InvariantCulture) + " 个视频");
+                if (autoSubDrop > 0)
+                    AppendLogLine(Color.FromArgb(0x1F, 0x6F, 0x3F),
+                        "已自动匹配同目录字幕 " + autoSubDrop.ToString(CultureInfo.InvariantCulture) + " 个");
                 if (skippedDup > 0)
                     AppendLogLine(Color.FromArgb(0x66, 0x66, 0x66),
                         "已跳过重复源文件：" + skippedDup.ToString(CultureInfo.InvariantCulture) + " 个");
@@ -3718,7 +4325,8 @@ namespace FixVideoTimeLine
             {
                 int qi = runnable[i];
                 if (qi >= 0 && qi < _queue.Count && _queue[qi].Task != null
-                    && _queue[qi].Task.Settings != null && _queue[qi].Task.Settings.UseHardware)
+                    && _queue[qi].Task.Settings != null && _queue[qi].Task.Settings.UseHardware
+                    && _queue[qi].Task.Settings.VideoCodec != VideoCodecKind.Copy)
                     return true;
             }
             return false;
@@ -3824,13 +4432,12 @@ namespace FixVideoTimeLine
                 MessageBox.Show(this, "队列为空，请先在「文件」页选择视频并加入队列。", AppConfig.EncodeFeatureName);
                 return;
             }
-            // 可执行：等待中 / 已停止 / 失败（完成和跳过的不重复跑）
+            // 可执行：未开始 / 已停止 / 失败（完成和跳过的不重复跑）——按状态标记位判断，不解析文本
             var runnable = new List<int>();
             for (int i = 0; i < _queue.Count; i++)
             {
-                string st = _queue[i].Status;
-                // 完成状态带体积变化后缀（「完成 +12.3%」/「完成 -5.2%」），必须按前缀判断
-                if (st.StartsWith("完成", StringComparison.Ordinal) || st.StartsWith("跳过", StringComparison.Ordinal)) continue;
+                QueueItemState qs = _queue[i].State;
+                if (qs == QueueItemState.Done || qs == QueueItemState.Skipped) continue;
                 runnable.Add(i);
             }
             if (runnable.Count == 0)
@@ -3902,6 +4509,7 @@ namespace FixVideoTimeLine
                 int qi = runnable[i];
                 QueuedItem item = _queue[qi];
                 EncodeTask task = item.Task.Clone();
+                task.Capability = _capability;
                 if (task.SourceInfo == null || !task.SourceInfo.Probed) { unprobed++; continue; }
                 ApplyRuntimeHardware(task);
                 EncodePlanner.NormalizeTask(task);
@@ -3911,6 +4519,7 @@ namespace FixVideoTimeLine
                 string desired = task.EffectiveTargetPath;
                 if (!useOverwrite && task.SkipIfExists && File.Exists(desired))
                 {
+                    item.State = QueueItemState.Skipped;
                     item.Status = "跳过：已存在";
                     item.Progress = 0;
                     skipped++;
@@ -3941,12 +4550,16 @@ namespace FixVideoTimeLine
             _runTotal = runItems.Count;
             _runOk = _runFail = _runSkip = _runStop = _runSkipRun = 0;
             _runSkip = skipped;
-            _runProgress = new int[_runTotal];
+            _runProgress = new List<int>();
+            for (int i = 0; i < _runTotal; i++) _runProgress.Add(0);
+            _runReserved = reserved;
+            _appending = false;
             _runConcurrency = _concurrency;
             _slots.Reset();
             _stopRequested = false;
             _stoppingUi = false;
             _running = true;
+            if (_slotTimer != null) _slotTimer.Start();
             _btnStart.Enabled = false;
             _btnStop.Enabled = true;
             _pgTotal.Value = 0;
@@ -3973,8 +4586,12 @@ namespace FixVideoTimeLine
                 try
                 {
                     try { OutputPlanner.SweepStaleTemp(); } catch { }
-                    EncodeBatchRunner.Run(runItems.Count, _runConcurrency,
+                    // 动态队列：运行中追加的任务会被空闲 worker 立即领取；队列取空自动收尾
+                    DynamicBatchRunner.Run(5,
+                        delegate { return _runConcurrency; },
+                        delegate { return AcquireRunItem(); },
                         delegate { return _stopRequested; },
+                        delegate { return CanFinishRun(); },
                         delegate(int idx) { RunOneItem(idx); });
                 }
                 catch (Exception ex) { fatal = ex; }
@@ -4026,20 +4643,78 @@ namespace FixVideoTimeLine
         {
             if (_lblSlots == null) return;
             var sb = new StringBuilder();
-            int n = _running ? Math.Max(_runConcurrency, 2) : Math.Max(2, Math.Min(5, _concurrency));
-            if (n < 2) n = 2;
+            int n = _running ? _runConcurrency : _concurrency;
+            if (n < 1) n = 1;
+            if (n > 5) n = 5;
             if (n > _slots.Capacity) n = _slots.Capacity;
-            string[] texts = _slots.Snapshot(n);
+            SlotInfo[] states = _slots.SnapshotSlots(n, DateTime.UtcNow);
             for (int i = 0; i < n; i++)
             {
                 if (i > 0) sb.Append("\r\n");
-                string t = i < texts.Length ? texts[i] : null;
-                sb.Append("槽 ");
-                sb.Append((i + 1).ToString(CultureInfo.InvariantCulture));
-                sb.Append("：");
-                sb.Append(string.IsNullOrEmpty(t) ? "空闲" : t);
+                sb.Append(EtaEstimator.FormatSlotLine(i + 1, i < states.Length ? states[i] : null));
             }
             _lblSlots.Text = sb.ToString();
+        }
+
+        /// <summary>领取下一个未领取的运行项（动态队列的工作项来源，_taskGate 内原子化）。</summary>
+        private int? AcquireRunItem()
+        {
+            lock (_taskGate)
+            {
+                if (_runItems == null) return null;
+                for (int i = 0; i < _runItems.Count; i++)
+                {
+                    RunItem ri = _runItems[i];
+                    if (ri != null && !ri.Claimed)
+                    {
+                        ri.Claimed = true;
+                        return i;
+                    }
+                }
+                return null;
+            }
+        }
+
+        /// <summary>队列取空且没有追加中的导入时允许本轮自动收尾。</summary>
+        private bool CanFinishRun()
+        {
+            lock (_taskGate)
+            {
+                return !_busyIo && !_appending;
+            }
+        }
+
+        /// <summary>运行中把新入队任务追加进运行列表：立即被空闲 worker 领取（自动续跑）。</summary>
+        private void AppendRunItems(List<QueuedItem> items, int startQueueIndex)
+        {
+            if (!_running || items == null || items.Count == 0) return;
+            lock (_taskGate)
+            {
+                if (_runItems == null) return;
+                for (int i = 0; i < items.Count; i++)
+                {
+                    EncodeTask t = items[i].Task.Clone();
+                    t.Capability = _capability;
+                    ApplyRuntimeHardware(t);
+                    EncodePlanner.NormalizeTask(t);
+                    string resolved = EncodePlanner.ResolveRunTarget(t, _runReserved);
+                    t.EffectiveTargetPath = resolved;
+                    t.TargetPath = resolved;
+                    var ri = new RunItem();
+                    ri.QueueIndex = startQueueIndex + i;
+                    ri.Task = t;
+                    _runItems.Add(ri);
+                }
+                int newTotal = _runItems.Count;
+                lock (_runGate)
+                {
+                    while (_runProgress != null && _runProgress.Count < newTotal) _runProgress.Add(0);
+                    _runTotal = newTotal;
+                }
+            }
+            AppendLogLine(Color.FromArgb(0x1F, 0x6F, 0x3F),
+                "运行中追加 " + items.Count.ToString(CultureInfo.InvariantCulture) + " 个任务，自动续跑");
+            UpdateBanner();
         }
 
         private void RunOneItem(int idx)
@@ -4056,10 +4731,10 @@ namespace FixVideoTimeLine
                     ri = _runItems != null && idx >= 0 && idx < _runItems.Count ? _runItems[idx] : null;
                     if (ri == null) return;
                     qi = ri.QueueIndex;
-                    if (ri.Skipped) skip = true;
+                    if (qi >= 0 && qi < _queue.Count && _queue[qi].State == QueueItemState.Skipped) skip = true;
                     else
                     {
-                        ri.Started = true;
+                        ri.Claimed = true;
                         task = ri.Task;
                     }
                 }
@@ -4067,15 +4742,7 @@ namespace FixVideoTimeLine
                 {
                     lock (_runGate) { _runSkipRun++; }
                     Log.Warn("跳过：目标已存在（运行中编辑后满足跳过条件） #" + (qi + 1).ToString(CultureInfo.InvariantCulture));
-                    Ui(delegate
-                    {
-                        if (qi >= 0 && qi < _queue.Count)
-                        {
-                            _queue[qi].Status = "跳过：已存在";
-                            _queue[qi].Progress = 0;
-                            UpdateQueueRowStatus(qi);
-                        }
-                    });
+                    SetQueueState(qi, QueueItemState.Skipped, 0, "");
                     return;
                 }
                 if (task == null) return;
@@ -4084,18 +4751,14 @@ namespace FixVideoTimeLine
                 try { name = Path.GetFileName(task.SourcePath); } catch { name = task.SourcePath; }
                 string tag = "[" + (idx + 1).ToString(CultureInfo.InvariantCulture) + "/"
                     + _runTotal.ToString(CultureInfo.InvariantCulture) + "]";
-                slot = _slots.Acquire(tag + " " + name + " 0%");
+                slot = _slots.Acquire(tag + " " + name);
+                int lastPct = 0;
 
                 string head = "──── " + tag + " " + name + " ────";
+                SetQueueState(qi, QueueItemState.Encoding, 0, "");
                 Ui(delegate
                 {
-                    if (qi >= 0 && qi < _queue.Count)
-                    {
-                        _queue[qi].Status = "编码中 0%";
-                        _queue[qi].Progress = 0;
-                        UpdateQueueRowStatus(qi);
-                    }
-                    if (slot >= 0) _slots.Update(slot, tag + " " + name + " 0%");
+                    if (slot >= 0) _slots.Update(slot, tag + " " + name, 0);
                     UpdateWorkSlots();
                     AppendLogLine(Color.FromArgb(0x22, 0x22, 0x22), head);
                     AppendLogLine(Color.FromArgb(0x66, 0x66, 0x66), "    " + EncodePlanner.TaskSummaryLine(task));
@@ -4121,16 +4784,17 @@ namespace FixVideoTimeLine
                     },
                     delegate(int pct)
                     {
-                        lock (_runGate) { if (_runProgress != null && idx < _runProgress.Length) _runProgress[idx] = pct; }
+                        lock (_runGate) { if (_runProgress != null && idx < _runProgress.Count) _runProgress[idx] = pct; }
+                        if (slot >= 0)
+                        {
+                            // 硬件回退重试会让进度从 0 重来，重置计时起点避免倒计时失真
+                            if (pct < lastPct) _slots.Restart(slot);
+                            lastPct = pct;
+                            _slots.Update(slot, tag + " " + name, pct);
+                        }
+                        SetQueueState(qi, QueueItemState.Encoding, pct, "");
                         Ui(delegate
                         {
-                            if (qi >= 0 && qi < _queue.Count)
-                            {
-                                _queue[qi].Status = "编码中 " + pct.ToString(CultureInfo.InvariantCulture) + "%";
-                                _queue[qi].Progress = pct;
-                                UpdateQueueRowStatus(qi);
-                            }
-                            if (slot >= 0) _slots.Update(slot, tag + " " + name + " " + pct.ToString(CultureInfo.InvariantCulture) + "%");
                             UpdateWorkSlots();
                             UpdateOverallProgress();
                         });
@@ -4160,7 +4824,7 @@ namespace FixVideoTimeLine
                     catch { }
                     string deltaText = EncodePlanner.SizeDeltaText(srcBytes, outBytes);
                     string deltaShort = EncodePlanner.SizeDeltaShort(srcBytes, outBytes);
-                    string statusText = "完成" + (deltaShort.Length > 0 ? " " + deltaShort : "");
+                    string statusSuffix = deltaShort.Length > 0 ? deltaShort : "";
                     string tail = string.Format(CultureInfo.InvariantCulture,
                         "完成：退出码 0，用时 {0:N1} 秒，{1} MB{2} → {3}{4}",
                         result.Seconds, mb, deltaText.Length > 0 ? "（" + deltaText + "）" : "",
@@ -4170,16 +4834,8 @@ namespace FixVideoTimeLine
                         "体积对比：源 {0} 字节 → 输出 {1} 字节{2}",
                         srcBytes, outBytes, deltaText.Length > 0 ? "（" + deltaText + "）" : ""));
                     lock (_runGate) { _runOk++; }
-                    Ui(delegate
-                    {
-                        if (qi >= 0 && qi < _queue.Count)
-                        {
-                            _queue[qi].Status = statusText;
-                            _queue[qi].Progress = 100;
-                            UpdateQueueRowStatus(qi);
-                        }
-                        AppendLogLine(Color.FromArgb(0x1F, 0x6F, 0x3F), tail);
-                    });
+                    SetQueueState(qi, QueueItemState.Done, 100, statusSuffix);
+                    Ui(delegate { AppendLogLine(Color.FromArgb(0x1F, 0x6F, 0x3F), tail); });
                 }
                 else if (result.ExitCode == EncodeEngine.StoppedExitCode)
                 {
@@ -4187,16 +4843,9 @@ namespace FixVideoTimeLine
                         result.Seconds);
                     Log.Warn(tail);
                     lock (_runGate) { _runStop++; }
-                    Ui(delegate
-                    {
-                        if (qi >= 0 && qi < _queue.Count)
-                        {
-                            _queue[qi].Status = "已停止";
-                            _queue[qi].Progress = 0;
-                            UpdateQueueRowStatus(qi);
-                        }
-                        AppendLogLine(Color.FromArgb(0xB0, 0x50, 0x00), tail);
-                    });
+                    // 仅「已开始被停止」标记为 Stopped；未开始的任务仍保持「未开始」
+                    SetQueueState(qi, QueueItemState.Stopped, 0, "");
+                    Ui(delegate { AppendLogLine(Color.FromArgb(0xB0, 0x50, 0x00), tail); });
                 }
                 else
                 {
@@ -4207,14 +4856,9 @@ namespace FixVideoTimeLine
                         result.ExitCode, result.Seconds, reason, kind.ToString());
                     Log.Err(tail);
                     lock (_runGate) { _runFail++; }
+                    SetQueueState(qi, QueueItemState.Failed, 0, "");
                     Ui(delegate
                     {
-                        if (qi >= 0 && qi < _queue.Count)
-                        {
-                            _queue[qi].Status = "失败";
-                            _queue[qi].Progress = 0;
-                            UpdateQueueRowStatus(qi);
-                        }
                         AppendLogLine(Color.FromArgb(0xC0, 0x30, 0x30), tail);
                         if (!string.IsNullOrEmpty(result.Error))
                             AppendLogLine(Color.FromArgb(0xC0, 0x30, 0x30), "    " + result.Error);
@@ -4226,14 +4870,10 @@ namespace FixVideoTimeLine
                 try { Log.Err("内部错误：" + ex.ToString()); } catch { }
                 lock (_runGate) { _runFail++; }
                 string msg = ex.Message;
+                SetQueueState(qi, QueueItemState.Failed, 0, "");
                 Ui(delegate
                 {
-                    if (qi >= 0 && qi < _queue.Count)
-                    {
-                        _queue[qi].Status = "失败：内部错误";
-                        _queue[qi].Progress = 0;
-                        UpdateQueueRowStatus(qi);
-                    }
+                    if (qi >= 0 && qi < _queue.Count) _queue[qi].Status = "失败：内部错误";
                     AppendLogLine(Color.FromArgb(0xC0, 0x30, 0x30), "结果：失败（内部错误：" + msg + "）");
                 });
             }
@@ -4253,8 +4893,8 @@ namespace FixVideoTimeLine
             lock (_runGate)
             {
                 if (_runProgress == null) return;
-                n = _runProgress.Length;
-                for (int i = 0; i < _runProgress.Length; i++) sum += _runProgress[i];
+                n = _runProgress.Count;
+                for (int i = 0; i < _runProgress.Count; i++) sum += _runProgress[i];
             }
             if (n <= 0) return;
             int pct = Math.Min(100, Math.Max(0, sum / n));
@@ -4281,6 +4921,7 @@ namespace FixVideoTimeLine
         private void FinishRunUi(Exception fatal, string head)
         {
             _running = false;
+            if (_slotTimer != null) _slotTimer.Stop();
             _preparing = false;
             _stoppingUi = false;
             _btnStart.Enabled = true;
@@ -4290,21 +4931,10 @@ namespace FixVideoTimeLine
             UpdateBanner();
             if (!_stopRequested && fatal == null)
             {
-                lock (_runGate) { if (_runProgress != null) for (int i = 0; i < _runProgress.Length; i++) _runProgress[i] = 100; }
+                lock (_runGate) { if (_runProgress != null) for (int i = 0; i < _runProgress.Count; i++) _runProgress[i] = 100; }
                 try { _pgTotal.Value = 100; } catch { }
             }
-            if (_stopRequested)
-            {
-                // 停止后未开始的任务统一显示「已停止」（可再次点击开始重新执行）
-                for (int i = 0; i < _queue.Count; i++)
-                {
-                    if (_queue[i].Status == "等待中")
-                    {
-                        _queue[i].Status = "已停止";
-                        _queue[i].Progress = 0;
-                    }
-                }
-            }
+            // 停止时未开始的任务保持「未开始」（标记位 NotStarted），可再次点击开始重新执行
             AppendLogLine(_stopRequested ? Color.FromArgb(0xB0, 0x50, 0x00) : Color.FromArgb(0x1F, 0x4E, 0x79), head);
             if (fatal != null)
             {
@@ -4395,6 +5025,7 @@ namespace FixVideoTimeLine
             {
                 _formClosing = true;
                 _ioStop = true;
+                if (_slotTimer != null) { _slotTimer.Stop(); _slotTimer.Dispose(); _slotTimer = null; }
                 if (_boldFont != null) { _boldFont.Dispose(); _boldFont = null; }
                 if (_monoFont != null) { _monoFont.Dispose(); _monoFont = null; }
             }

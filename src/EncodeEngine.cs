@@ -148,7 +148,7 @@ namespace FixVideoTimeLine
 
         private static MediaInfo ProbeByFfprobe(string ffprobe, string file)
         {
-            string args = "-v error -print_format json -show_format -show_streams " + FixEngine.QuoteArg(file);
+            string args = "-v error -print_format json -show_format -show_streams -show_chapters " + FixEngine.QuoteArg(file);
             int code;
             string text = ReadProcess(ffprobe, args, out code);
             if (string.IsNullOrEmpty(text)) return null;
@@ -172,7 +172,15 @@ namespace FixVideoTimeLine
                 info.BitRate = LongVal(DictGet(fmt, "bit_rate"));
                 if (info.BitRate <= 0 && info.SizeBytes > 0 && info.DurationSeconds > 0)
                     info.BitRate = (long)Math.Round(info.SizeBytes * 8.0 / info.DurationSeconds);
+                var ftags = DictGet(fmt, "tags") as Dictionary<string, object>;
+                if (ftags != null)
+                    foreach (KeyValuePair<string, object> kv in ftags)
+                        info.FormatTags[kv.Key] = StrVal(kv.Value);
             }
+            object chaptersObj = DictGet(root, "chapters");
+            System.Collections.IEnumerable chapters = chaptersObj as System.Collections.IEnumerable;
+            if (chapters != null && !(chaptersObj is string))
+                foreach (object ch in chapters) info.ChapterCount++;
             object streamsObj = DictGet(root, "streams");
             int audioOrd = 0;
             int subOrd = 0;
@@ -208,6 +216,10 @@ namespace FixVideoTimeLine
                         info.ColorSpace = StrVal(DictGet(s, "color_space"));
                         info.ColorTransfer = StrVal(DictGet(s, "color_transfer"));
                         info.ColorPrimaries = StrVal(DictGet(s, "color_primaries"));
+                        info.ColorRange = StrVal(DictGet(s, "color_range"));
+                        info.ChromaLocation = StrVal(DictGet(s, "chroma_location"));
+                        info.SampleAspectRatio = StrVal(DictGet(s, "sample_aspect_ratio"));
+                        info.DisplayAspectRatio = StrVal(DictGet(s, "display_aspect_ratio"));
                         info.Width = IntVal(DictGet(s, "width"));
                         info.Height = IntVal(DictGet(s, "height"));
                         double fps = ParseFps(StrVal(DictGet(s, "avg_frame_rate")));
@@ -416,6 +428,258 @@ namespace FixVideoTimeLine
         public List<string> Warnings = new List<string>();
     }
 
+    /// <summary>
+    /// 硬件能力探测（编码/解码/GPU 缩放/10bit），启动时后台跑一次并缓存到磁盘。
+    /// 关键：结论必须来自程序自身运行环境下的真实短编码，不能靠环境推断。
+    /// </summary>
+    internal static class GpuCapabilityProbe
+    {
+        private static readonly object _gate = new object();
+        private static readonly object _probeLock = new object();
+        private static GpuCapability _cached;
+        private static string _cachedKey = "";
+        private const int TimeoutMs = 8000;
+
+        public static string CachePath
+        {
+            get { return Path.Combine(AppConfig.Root, "tools", "gpu_capability.json"); }
+        }
+
+        /// <summary>读取 ffmpeg 版本首行（不依赖 FfmpegManager，便于纯代码测试项目复用）。</summary>
+        private static string ReadVersion(string ff)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo();
+                psi.FileName = ff;
+                psi.Arguments = "-hide_banner -version";
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                using (var p = new Process())
+                {
+                    p.StartInfo = psi;
+                    p.Start();
+                    string line = p.StandardOutput.ReadLine();
+                    p.StandardOutput.ReadToEnd();
+                    p.StandardError.ReadToEnd();
+                    if (!p.WaitForExit(4000)) { try { p.Kill(); } catch { } }
+                    return line ?? "";
+                }
+            }
+            catch { return ""; }
+        }
+
+        public static string MakeKey(string ffmpegExe)
+        {
+            string ver = "";
+            try { ver = ReadVersion(ffmpegExe); } catch { }
+            long size = 0;
+            long ticks = 0;
+            try
+            {
+                var fi = new FileInfo(ffmpegExe);
+                size = fi.Length;
+                ticks = fi.LastWriteTimeUtc.Ticks;
+            }
+            catch { }
+            return (ffmpegExe ?? "") + "|" + ver + "|" + size.ToString(CultureInfo.InvariantCulture)
+                + "|" + ticks.ToString(CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>取能力：内存缓存 → 磁盘缓存 → 真实探测（结果写回磁盘）。</summary>
+        public static GpuCapability Get(string ffmpegExe)
+        {
+            if (string.IsNullOrEmpty(ffmpegExe) || !File.Exists(ffmpegExe)) return new GpuCapability();
+            string key = MakeKey(ffmpegExe);
+            lock (_gate)
+            {
+                if (_cached != null && _cachedKey == key) return _cached;
+            }
+            lock (_probeLock)
+            {
+                lock (_gate) { if (_cached != null && _cachedKey == key) return _cached; }
+                GpuCapability cap = Load(key);
+                if (cap == null)
+                {
+                    cap = Probe(ffmpegExe, key);
+                    Save(cap);
+                }
+                lock (_gate)
+                {
+                    _cached = cap;
+                    _cachedKey = key;
+                }
+                return cap;
+            }
+        }
+
+        /// <summary>强制重新探测（供界面「重新检测」使用）。</summary>
+        public static GpuCapability Refresh(string ffmpegExe)
+        {
+            if (string.IsNullOrEmpty(ffmpegExe) || !File.Exists(ffmpegExe)) return new GpuCapability();
+            lock (_probeLock)
+            {
+                string key = MakeKey(ffmpegExe);
+                GpuCapability cap = Probe(ffmpegExe, key);
+                Save(cap);
+                lock (_gate) { _cached = cap; _cachedKey = key; }
+                return cap;
+            }
+        }
+
+        private static GpuCapability Load(string key)
+        {
+            try
+            {
+                string path = CachePath;
+                if (!File.Exists(path)) return null;
+                var ser = new JavaScriptSerializer();
+                GpuCapability cap = ser.Deserialize<GpuCapability>(File.ReadAllText(path, Encoding.UTF8));
+                if (cap == null || cap.Key != key) return null;
+                return cap;
+            }
+            catch { return null; }
+        }
+
+        private static void Save(GpuCapability cap)
+        {
+            try
+            {
+                string path = CachePath;
+                string dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                var ser = new JavaScriptSerializer();
+                string tmp = path + ".tmp";
+                File.WriteAllText(tmp, ser.Serialize(cap), Encoding.UTF8);
+                if (File.Exists(path)) File.Delete(path);
+                File.Move(tmp, path);
+            }
+            catch { }
+        }
+
+        private static GpuCapability Probe(string ff, string key)
+        {
+            var cap = new GpuCapability();
+            cap.Key = key;
+            try { cap.FfmpegVersion = ReadVersion(ff); } catch { }
+            string sample = "";
+            try
+            {
+                Directory.CreateDirectory(AppConfig.TempRoot);
+                sample = Path.Combine(AppConfig.TempRoot, "_cap_probe.mp4");
+                var mk = new List<string>();
+                mk.Add("-hide_banner"); mk.Add("-loglevel"); mk.Add("error");
+                mk.Add("-f"); mk.Add("lavfi");
+                mk.Add("-i"); mk.Add("testsrc=size=320x240:rate=25:duration=0.6");
+                mk.Add("-c:v"); mk.Add("libx264"); mk.Add("-pix_fmt"); mk.Add("yuv420p");
+                mk.Add("-y"); mk.Add(sample);
+                var e0 = new List<string>();
+                EncodeEngine.RunSimple(ff, mk, TimeoutMs, e0);
+                if (!File.Exists(sample)) sample = "";
+            }
+            catch { sample = ""; }
+
+            // 编码器：复用既有 HardwareProbe（2 格式 × 4 硬件家族）
+            try
+            {
+                HardwareProbe hp = EncodeEngine.ProbeHardware(ff);
+                var codecs = new List<VideoCodecKind>();
+                codecs.Add(VideoCodecKind.H264); codecs.Add(VideoCodecKind.H265);
+                var hws = new List<HardwareKind>();
+                hws.Add(HardwareKind.Nvenc); hws.Add(HardwareKind.Qsv);
+                hws.Add(HardwareKind.Amf); hws.Add(HardwareKind.Mf);
+                for (int ci = 0; ci < codecs.Count; ci++)
+                    for (int hi = 0; hi < hws.Count; hi++)
+                        if (hp.IsAvailable(codecs[ci], hws[hi]))
+                        {
+                            string enc = EncodePlanner.VideoEncoderName(codecs[ci], true, hws[hi]);
+                            cap.Encoders.Add(enc);
+                            cap.HwPresetList.Add(EncodePlanner.HardwareLabel(hws[hi]));
+                        }
+            }
+            catch { }
+
+            // 硬件解码：只对真实短片实测
+            var decoders = new List<string>();
+            decoders.Add("cuda"); decoders.Add("qsv"); decoders.Add("d3d11va");
+            decoders.Add("d3d12va"); decoders.Add("dxva2"); decoders.Add("amf");
+            if (sample.Length > 0)
+            {
+                for (int i = 0; i < decoders.Count; i++)
+                {
+                    var a = new List<string>();
+                    a.Add("-hide_banner"); a.Add("-loglevel"); a.Add("error");
+                    a.Add("-hwaccel"); a.Add(decoders[i]);
+                    a.Add("-i"); a.Add(sample);
+                    a.Add("-frames:v"); a.Add("5");
+                    a.Add("-f"); a.Add("null"); a.Add("-");
+                    var e = new List<string>();
+                    if (EncodeEngine.RunSimple(ff, a, TimeoutMs, e) == 0) cap.Decoders.Add(decoders[i]);
+                }
+            }
+
+            // GPU 缩放：需与解码帧格式、编码器组成完整链路实测
+            if (sample.Length > 0)
+            {
+                if (cap.HasDecoder("qsv") && cap.HasEncoder("hevc_qsv"))
+                {
+                    var a = new List<string>();
+                    a.Add("-hide_banner"); a.Add("-loglevel"); a.Add("error");
+                    a.Add("-hwaccel"); a.Add("qsv"); a.Add("-hwaccel_output_format"); a.Add("qsv");
+                    a.Add("-i"); a.Add(sample); a.Add("-frames:v"); a.Add("5");
+                    a.Add("-vf"); a.Add("fps=25,vpp_qsv=w=160:h=120:format=nv12");
+                    a.Add("-c:v"); a.Add("hevc_qsv"); a.Add("-pix_fmt"); a.Add("nv12");
+                    a.Add("-f"); a.Add("null"); a.Add("-");
+                    var e = new List<string>();
+                    if (EncodeEngine.RunSimple(ff, a, TimeoutMs, e) == 0) cap.GpuScalers.Add("vpp_qsv");
+                }
+                if (cap.HasDecoder("cuda") && cap.HasEncoder("hevc_nvenc"))
+                {
+                    var a = new List<string>();
+                    a.Add("-hide_banner"); a.Add("-loglevel"); a.Add("error");
+                    a.Add("-hwaccel"); a.Add("cuda"); a.Add("-hwaccel_output_format"); a.Add("cuda");
+                    a.Add("-i"); a.Add(sample); a.Add("-frames:v"); a.Add("5");
+                    a.Add("-vf"); a.Add("scale_cuda=w=160:h=120:format=nv12");
+                    a.Add("-c:v"); a.Add("hevc_nvenc");
+                    a.Add("-f"); a.Add("null"); a.Add("-");
+                    var e = new List<string>();
+                    if (EncodeEngine.RunSimple(ff, a, TimeoutMs, e) == 0) cap.GpuScalers.Add("scale_cuda");
+                }
+            }
+
+            // 10bit 输出能力（按编码器名实测）
+            var enc10 = new List<string>();
+            enc10.Add("hevc_qsv"); enc10.Add("hevc_nvenc"); enc10.Add("h264_qsv"); enc10.Add("h264_nvenc");
+            enc10.Add("libx265"); enc10.Add("libx264");
+            if (sample.Length > 0)
+            {
+                for (int i = 0; i < enc10.Count; i++)
+                {
+                    string enc = enc10[i];
+                    if (enc.IndexOf("qsv") >= 0 || enc.IndexOf("nvenc") >= 0)
+                        if (!cap.HasEncoder(enc)) continue;
+                    var a = new List<string>();
+                    a.Add("-hide_banner"); a.Add("-loglevel"); a.Add("error");
+                    a.Add("-i"); a.Add(sample); a.Add("-frames:v"); a.Add("5");
+                    a.Add("-c:v"); a.Add(enc);
+                    a.Add("-pix_fmt"); a.Add(enc == "libx265" || enc == "libx264" ? "yuv420p10le" : "p010le");
+                    a.Add("-b:v"); a.Add("500k");
+                    a.Add("-f"); a.Add("null"); a.Add("-");
+                    var e = new List<string>();
+                    if (EncodeEngine.RunSimple(ff, a, TimeoutMs, e) == 0) cap.TenBitEncoders.Add(enc);
+                }
+            }
+
+            cap.DescribeText = "硬件解码：" + (cap.Decoders.Count > 0 ? string.Join("、", cap.Decoders.ToArray()) : "无")
+                + " ｜ GPU 缩放：" + (cap.GpuScalers.Count > 0 ? string.Join("、", cap.GpuScalers.ToArray()) : "无")
+                + " ｜ 硬件编码：" + (cap.Encoders.Count > 0 ? string.Join("、", cap.Encoders.ToArray()) : "无");
+            if (sample.Length > 0) { try { File.Delete(sample); } catch { } }
+            return cap;
+        }
+    }
+
     internal static class EncodeEngine
     {
         public const int StoppedExitCode = FixEngine.StoppedExitCode;
@@ -460,36 +724,50 @@ namespace FixVideoTimeLine
 
         private static bool TestEncoder(string ffmpegExe, string encoder, out string reason)
         {
+            // 部分硬件编码器（如 QSV/AMF）对默认像素格式敏感：默认失败时依次尝试常见硬件像素格式，
+            // 任一成功即视为可用，避免把可用编码器误判为不可用。
+            string[] pixList = new string[3];
+            pixList[0] = "";
+            pixList[1] = "nv12";
+            pixList[2] = "p010le";
             reason = "";
-            var args = new List<string>();
-            args.Add("-hide_banner");
-            args.Add("-loglevel"); args.Add("error");
-            args.Add("-f"); args.Add("lavfi");
-            args.Add("-i"); args.Add("testsrc=size=320x240:rate=25:duration=0.4");
-            args.Add("-frames:v"); args.Add("5");
-            args.Add("-c:v"); args.Add(encoder);
-            args.Add("-f"); args.Add("null");
-            args.Add("-");
-            var errLines = new List<string>();
-            int exit = RunSimple(ffmpegExe, args, 12000, errLines);
-            if (exit == 0) return true;
-            for (int i = 0; i < errLines.Count; i++)
+            string lastReason = "";
+            for (int pi = 0; pi < pixList.Length; pi++)
             {
-                string ln = errLines[i].Trim();
-                if (ln.Length == 0) continue;
-                if (ln.IndexOf("Copyright", StringComparison.Ordinal) >= 0) continue;
-                // 去掉 ffmpeg 的 "@ 0000..." 上下文部分，保留可读错误
-                int at = ln.IndexOf("] ", StringComparison.Ordinal);
-                if (at > 0) ln = ln.Substring(at + 2);
-                reason = ln;
-                if (reason.Length > 120) reason = reason.Substring(0, 120);
-                break;
+                var args = new List<string>();
+                args.Add("-hide_banner");
+                args.Add("-loglevel"); args.Add("error");
+                args.Add("-f"); args.Add("lavfi");
+                args.Add("-i"); args.Add("testsrc=size=320x240:rate=25:duration=0.4");
+                args.Add("-frames:v"); args.Add("5");
+                args.Add("-c:v"); args.Add(encoder);
+                if (pixList[pi].Length > 0) { args.Add("-pix_fmt"); args.Add(pixList[pi]); }
+                args.Add("-f"); args.Add("null");
+                args.Add("-");
+                var errLines = new List<string>();
+                int exit = RunSimple(ffmpegExe, args, 12000, errLines);
+                if (exit == 0) { reason = ""; return true; }
+                string r = "";
+                for (int i = 0; i < errLines.Count; i++)
+                {
+                    string ln = errLines[i].Trim();
+                    if (ln.Length == 0) continue;
+                    if (ln.IndexOf("Copyright", StringComparison.Ordinal) >= 0) continue;
+                    // 去掉 ffmpeg 的 "@ 0000..." 上下文部分，保留可读错误
+                    int at = ln.IndexOf("] ", StringComparison.Ordinal);
+                    if (at > 0) ln = ln.Substring(at + 2);
+                    r = ln;
+                    if (r.Length > 120) r = r.Substring(0, 120);
+                    break;
+                }
+                if (r.Length == 0) r = "探测失败（退出码 " + exit.ToString(CultureInfo.InvariantCulture) + "）";
+                if (lastReason.Length == 0) lastReason = r;
             }
-            if (reason.Length == 0) reason = "探测失败（退出码 " + exit.ToString(CultureInfo.InvariantCulture) + "）";
+            reason = lastReason.Length > 0 ? lastReason : "探测失败";
             return false;
         }
 
-        private static int RunSimple(string exe, List<string> args, int timeoutMs, List<string> errLines)
+        internal static int RunSimple(string exe, List<string> args, int timeoutMs, List<string> errLines)
         {
             int exit = -1;
             var psi = new ProcessStartInfo();
@@ -553,8 +831,9 @@ namespace FixVideoTimeLine
             if (task == null || task.Settings == null) { result.Error = "任务为空"; return result; }
             var swTotal = Stopwatch.StartNew();
 
-            bool canHardware = task.Settings.UseHardware && task.Settings.Hardware != HardwareKind.None;
-            int attempts = canHardware ? 2 : 1;
+            // 三级回退：全 GPU → 软解+硬编码 → 全软。只有实际存在 GPU 链路时才需要逐级尝试。
+            GpuPathPlan planned = EncodePlanner.PlanGpuPath(task, task.Capability, false);
+            int attempts = planned.Tier == 1 ? 3 : (planned.Tier == 2 ? 2 : 1);
             for (int attempt = 0; attempt < attempts; attempt++)
             {
                 if (shouldStop != null && shouldStop())
@@ -563,8 +842,9 @@ namespace FixVideoTimeLine
                     result.Error = "已停止";
                     return result;
                 }
-                bool forceSoftware = attempt == 1;
-                EncodeCommand cmd = EncodePlanner.BuildCommand(task, forceSoftware);
+                int tier = attempt == 0 ? 0 : (attempt == 1 ? (planned.Tier == 1 ? 2 : 3) : 3);
+                bool forceSoftware = tier == 3;
+                EncodeCommand cmd = EncodePlanner.BuildCommand(task, forceSoftware, tier);
                 for (int w = 0; w < cmd.Warnings.Count; w++)
                 {
                     if (!result.Warnings.Contains(cmd.Warnings[w])) result.Warnings.Add(cmd.Warnings[w]);
@@ -647,7 +927,7 @@ namespace FixVideoTimeLine
                     result.Seconds = swTotal.Elapsed.TotalSeconds;
                     result.OutputPath = cmd.FinalPath;
                     result.WritePath = cmd.WritePath;
-                    result.HardwareFallback = attempt == 1;
+                    result.HardwareFallback = attempt > 0;
                     return result;
                 }
 
@@ -669,13 +949,13 @@ namespace FixVideoTimeLine
                     return result;
                 }
 
-                // 硬件尝试失败 → 回退软件重试一次
-                if (attempt == 0 && canHardware)
+                // 逐级降级：全 GPU → 软解+硬编码 → 全软
+                if (attempt < attempts - 1)
                 {
                     if (onNotice != null)
-                        onNotice("硬件编码（" + EncodePlanner.VideoCodecLabel(task.Settings.VideoCodec) + " "
-                            + EncodePlanner.HardwareLabel(task.Settings.Hardware) + "）失败，退出码 "
-                            + exit.ToString(CultureInfo.InvariantCulture) + "，自动回退软件编码重试");
+                        onNotice("第 " + (attempt + 1).ToString(CultureInfo.InvariantCulture)
+                            + " 级链路失败（退出码 " + exit.ToString(CultureInfo.InvariantCulture) + "），"
+                            + (attempt == 0 && planned.Tier == 1 ? "降级为软解+硬编码重试" : "回退软件编码重试"));
                     continue;
                 }
                 swTotal.Stop();
@@ -866,18 +1146,139 @@ namespace FixVideoTimeLine
         }
     }
 
+    /// <summary>
+    /// 动态批次：固定 workerCap 个工作线程，用 activeLimit 控制同时活跃数（可运行中调整），
+    /// acquire() 领取下一个可执行任务；运行中追加任务会被空转的 worker 立即领取。
+    /// canFinish() 且全部空闲时队列取空自动收尾。
+    /// </summary>
+    internal static class DynamicBatchRunner
+    {
+        public static void Run(int workerCap, Func<int> activeLimit, Func<int?> acquire,
+            Func<bool> shouldStop, Func<bool> canFinish, Action<int> work)
+        {
+            if (work == null) return;
+            if (workerCap < 1) workerCap = 1;
+            object gate = new object();
+            int active = 0;
+            bool finished = false;
+            Exception failure = null;
+            var threads = new Thread[workerCap];
+            for (int i = 0; i < workerCap; i++)
+            {
+                var t = new Thread(delegate()
+                {
+                    try
+                    {
+                        while (true)
+                        {
+                            if (shouldStop != null && shouldStop()) return;
+                            lock (gate) { if (finished) return; }
+                            int limit = activeLimit != null ? activeLimit() : 1;
+                            if (limit < 1) limit = 1;
+                            int idx = -1;
+                            lock (gate)
+                            {
+                                if (active < limit)
+                                {
+                                    int? got = acquire != null ? acquire() : null;
+                                    if (got.HasValue) { idx = got.Value; active++; }
+                                }
+                            }
+                            if (idx >= 0)
+                            {
+                                try { work(idx); }
+                                finally { lock (gate) { active--; } }
+                                continue;
+                            }
+                            bool done;
+                            lock (gate)
+                            {
+                                done = finished;
+                                if (!done && active == 0 && canFinish != null && canFinish())
+                                {
+                                    finished = true;
+                                    done = true;
+                                }
+                            }
+                            if (done) return;
+                            Thread.Sleep(120);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        lock (gate) { if (failure == null) failure = ex; finished = true; }
+                    }
+                });
+                t.IsBackground = true;
+                threads[i] = t;
+                t.Start();
+            }
+            for (int i = 0; i < threads.Length; i++) threads[i].Join();
+            if (failure != null) throw new AggregateException(failure);
+        }
+    }
+
+    /// <summary>单槽进度快照（只读，供 UI 展示进度与预计剩余时间）。</summary>
+    internal class SlotInfo
+    {
+        public string Text;              // null = 空闲
+        public int Progress;             // 0..100
+        public double ElapsedSeconds;
+        public double RemainingSeconds;  // -1 = 无法估算
+    }
+
+    /// <summary>按「已用时间 / 进度比例」线性估算剩余时间并格式化为倒计时（纯函数，可回归测试）。</summary>
+    internal static class EtaEstimator
+    {
+        /// <summary>进度 0 或已用时间 &lt;=0 时返回 -1；进度 100 返回 0。</summary>
+        public static double RemainingSeconds(double elapsedSeconds, int pct)
+        {
+            if (elapsedSeconds <= 0 || pct <= 0) return -1;
+            if (pct >= 100) return 0;
+            double remain = elapsedSeconds * (100.0 - pct) / pct;
+            return remain < 0 ? 0 : remain;
+        }
+
+        /// <summary>秒数格式化为 HH:MM:SS（向上取整到秒），负数返回 --:--:--，上限 99:59:59。</summary>
+        public static string FormatCountdown(double seconds)
+        {
+            if (seconds < 0) return "--:--:--";
+            long total = (long)Math.Ceiling(seconds);
+            if (total > 359999) total = 359999;
+            long h = total / 3600;
+            long m = (total % 3600) / 60;
+            long s = total % 60;
+            return h.ToString("00", CultureInfo.InvariantCulture) + ":"
+                + m.ToString("00", CultureInfo.InvariantCulture) + ":"
+                + s.ToString("00", CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>槽位展示行：空闲「槽 N：空闲」，运行中「槽 N：标签 进度 剩 HH:MM:SS」。</summary>
+        public static string FormatSlotLine(int slotNo, SlotInfo info)
+        {
+            string head = "槽 " + slotNo.ToString(CultureInfo.InvariantCulture) + "：";
+            if (info == null || string.IsNullOrEmpty(info.Text)) return head + "空闲";
+            string eta = info.RemainingSeconds < 0 ? "--:--:--" : FormatCountdown(info.RemainingSeconds);
+            return head + info.Text + " 剩 " + eta;
+        }
+    }
+
     /// <summary>线程安全并发槽池：获取即占用，进度更新与释放都在锁内完成；UI 只读快照。</summary>
     internal class SlotPool
     {
         private readonly object _gate = new object();
         private readonly string[] _texts;
         private readonly bool[] _busy;
+        private readonly int[] _pct;
+        private readonly DateTime[] _startedUtc;
 
         public SlotPool(int capacity)
         {
             if (capacity < 1) capacity = 1;
             _texts = new string[capacity];
             _busy = new bool[capacity];
+            _pct = new int[capacity];
+            _startedUtc = new DateTime[capacity];
         }
 
         public int Capacity { get { return _texts.Length; } }
@@ -892,6 +1293,8 @@ namespace FixVideoTimeLine
                     if (_busy[i]) continue;
                     _busy[i] = true;
                     _texts[i] = text;
+                    _pct[i] = 0;
+                    _startedUtc[i] = DateTime.UtcNow;
                     return i;
                 }
                 return -1;
@@ -906,6 +1309,32 @@ namespace FixVideoTimeLine
             }
         }
 
+        /// <summary>同步更新文字与进度百分比（0..100），供倒计时估算使用。</summary>
+        public void Update(int slot, string text, int pct)
+        {
+            lock (_gate)
+            {
+                if (slot >= 0 && slot < _texts.Length && _busy[slot])
+                {
+                    _texts[slot] = text;
+                    _pct[slot] = pct < 0 ? 0 : (pct > 100 ? 100 : pct);
+                }
+            }
+        }
+
+        /// <summary>重试导致进度归零时重置计时起点。</summary>
+        public void Restart(int slot)
+        {
+            lock (_gate)
+            {
+                if (slot >= 0 && slot < _busy.Length && _busy[slot])
+                {
+                    _pct[slot] = 0;
+                    _startedUtc[slot] = DateTime.UtcNow;
+                }
+            }
+        }
+
         public void Release(int slot)
         {
             lock (_gate)
@@ -914,6 +1343,7 @@ namespace FixVideoTimeLine
                 {
                     _busy[slot] = false;
                     _texts[slot] = null;
+                    _pct[slot] = 0;
                 }
             }
         }
@@ -926,6 +1356,7 @@ namespace FixVideoTimeLine
                 {
                     _busy[i] = false;
                     _texts[i] = null;
+                    _pct[i] = 0;
                 }
             }
         }
@@ -939,6 +1370,31 @@ namespace FixVideoTimeLine
                 if (count > _texts.Length) count = _texts.Length;
                 string[] arr = new string[count];
                 for (int i = 0; i < count; i++) arr[i] = _texts[i];
+                return arr;
+            }
+        }
+
+        /// <summary>返回前 count 个槽的进度与倒计时快照（nowUtc 可注入以便回归测试）。</summary>
+        public SlotInfo[] SnapshotSlots(int count, DateTime nowUtc)
+        {
+            lock (_gate)
+            {
+                if (count < 0) count = 0;
+                if (count > _texts.Length) count = _texts.Length;
+                SlotInfo[] arr = new SlotInfo[count];
+                for (int i = 0; i < count; i++)
+                {
+                    var s = new SlotInfo();
+                    if (_busy[i])
+                    {
+                        s.Text = _texts[i];
+                        s.Progress = _pct[i];
+                        s.ElapsedSeconds = (nowUtc - _startedUtc[i]).TotalSeconds;
+                        if (s.ElapsedSeconds < 0) s.ElapsedSeconds = 0;
+                        s.RemainingSeconds = EtaEstimator.RemainingSeconds(s.ElapsedSeconds, s.Progress);
+                    }
+                    arr[i] = s;
+                }
                 return arr;
             }
         }

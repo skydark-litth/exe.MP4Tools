@@ -22,7 +22,7 @@ namespace FixVideoTimeLine
     internal static class AppConfig
     {
         public const string AppName = "视频处理小工具";
-        public const string AppVer = "1.8";
+        public const string AppVer = "2.3";
 
         /// <summary>二级功能窗口的标题名（视频时间轴修复）。</summary>
         public const string FixFeatureName = "视频时间轴修复";
@@ -34,7 +34,10 @@ namespace FixVideoTimeLine
         public const string EncodeOutSubDir = "encoded";
 
         /// <summary>编码配置组文件名（位于运行目录）。</summary>
-        public const string EncodeConfigFile = "encode_config.json";
+        public const string EncodeConfigFile = "encode_config.xml";
+
+        /// <summary>队列保存文件名（位于运行目录，手工保存/读取）。</summary>
+        public const string QueueFile = "queue.xml";
 
         /// <summary>输出子目录名：&lt;源目录&gt;\genpts\&lt;原文件名&gt;</summary>
         public const string OutSubDir = "genpts";
@@ -51,12 +54,34 @@ namespace FixVideoTimeLine
         /// <summary>覆盖提交失败时保留修复结果的目录名（位于运行目录下）：&lt;运行目录&gt;\recovery\。</summary>
         public const string RecoveryDirName = "recovery";
 
-        /// <summary>认定为视频的扩展名（小写，含点）。</summary>
+        /// <summary>认定为视频的扩展名（小写，含点）：常见容器 + 可解码裸流/广播与摄像机格式。</summary>
         public static readonly string[] VideoExt = new string[]
         {
             ".mp4", ".mkv", ".mov", ".avi", ".flv", ".wmv", ".m4v", ".ts", ".mts",
-            ".m2ts", ".mpg", ".mpeg", ".rmvb", ".rm", ".webm", ".3gp", ".vob", ".asf"
+            ".m2ts", ".mpg", ".mpeg", ".rmvb", ".rm", ".webm", ".3gp", ".vob", ".asf",
+            ".f4v", ".3g2", ".divx", ".ogv", ".ogm", ".mxf", ".mk3d", ".mpv", ".mvi",
+            ".evo", ".vro", ".tod", ".rec", ".gxf", ".nut",
+            ".m1v", ".m2v", ".dv", ".y4m", ".ivf", ".h264", ".264", ".h265", ".hevc"
         };
+
+        /// <summary>可烧录（文本）字幕扩展名（小写，含点）。.sub 需内容判读排除 VobSub 位图。</summary>
+        public static readonly string[] SubtitleBurnExt = new string[]
+        {
+            ".ass", ".ssa", ".srt", ".vtt", ".smi", ".sami", ".mpl2",
+            ".jss", ".pjs", ".stl", ".sub"
+        };
+
+        /// <summary>字幕文件对话框过滤器（自动匹配与手动选择共用同一批格式）。</summary>
+        public static string SubtitleFileFilter
+        {
+            get
+            {
+                var parts = new List<string>();
+                for (int i = 0; i < SubtitleBurnExt.Length; i++) parts.Add("*" + SubtitleBurnExt[i]);
+                return "字幕文件|" + string.Join(";", parts.ToArray())
+                    + "|所有文件|*.*";
+            }
+        }
 
         /// <summary>修复策略固定：先增强，失败自动降级基础。</summary>
         public static readonly string[] FixModes = new string[] { "Strong", "Basic" };

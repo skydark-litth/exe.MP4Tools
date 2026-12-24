@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Xml;
 using System.Web.Script.Serialization;
 
 namespace FixVideoTimeLine
@@ -10,11 +11,72 @@ namespace FixVideoTimeLine
     // ======================= 枚举与模型 =======================
 
     internal enum EncodeContainer { Mp4 = 0, Mkv = 1 }
-    internal enum VideoCodecKind { H264 = 0, H265 = 1 }
+    internal enum VideoCodecKind { H264 = 0, H265 = 1, Copy = 2 }
     internal enum HardwareKind { None = 0, Nvenc = 1, Qsv = 2, Amf = 3, Mf = 4 }
     internal enum AudioCodecKind { Copy = 0, Aac = 1, Mp3 = 2 }
     internal enum SubtitleMode { None = 0, Burn = 1, Soft = 2 }
     internal enum SubKind { External = 0, Embedded = 1 }
+
+    /// <summary>队列任务状态标记位（唯一真源；Status 文本由它生成）。</summary>
+    internal enum QueueItemState { NotStarted = 0, Encoding = 1, Done = 2, Failed = 3, Skipped = 4, Stopped = 5 }
+
+    /// <summary>硬件解码方式；Auto 由能力探测结果自动挑选。</summary>
+    internal enum DecodeModeKind
+    {
+        Auto = 0, Off = 1, Cuda = 2, Qsv = 3, D3d11va = 4, D3d12va = 5, Dxva2 = 6, Amf = 7
+    }
+
+    /// <summary>缩放/格式转换的执行位置。</summary>
+    internal enum ScaleModeKind { Auto = 0, Cpu = 1, Gpu = 2 }
+
+    /// <summary>输出位深；Auto 按源视频与所选编码链路自动推荐。</summary>
+    internal enum BitDepthKind { Auto = 0, Eight = 8, Ten = 10 }
+
+    /// <summary>本机硬件能力探测结果（按 FFmpeg 可执行文件缓存到磁盘）。</summary>
+    internal class GpuCapability
+    {
+        public string Key = "";
+        public string FfmpegVersion = "";
+        public List<string> Decoders = new List<string>();      // 可用的 -hwaccel 名称
+        public List<string> GpuScalers = new List<string>();    // 可用的 GPU 缩放滤镜
+        public List<string> Encoders = new List<string>();      // 可用编码器名
+        public List<string> TenBitEncoders = new List<string>();// 支持 10bit 输出的编码器
+        public List<string> HwPresetList = new List<string>();  // 硬件编码器列表（描述用）
+        public string DescribeText = "";
+
+        public bool HasDecoder(string s)
+        {
+            for (int i = 0; i < Decoders.Count; i++)
+                if (string.Equals(Decoders[i], s, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+        public bool HasScaler(string s)
+        {
+            for (int i = 0; i < GpuScalers.Count; i++)
+                if (string.Equals(GpuScalers[i], s, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+        public bool HasEncoder(string s)
+        {
+            for (int i = 0; i < Encoders.Count; i++)
+                if (string.Equals(Encoders[i], s, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+        public bool HasTenBitEncoder(string s)
+        {
+            for (int i = 0; i < TenBitEncoders.Count; i++)
+                if (string.Equals(TenBitEncoders[i], s, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+        public string Describe()
+        {
+            if (!string.IsNullOrEmpty(DescribeText)) return DescribeText;
+            List<string> enc = Encoders.Count > 0 ? Encoders : HwPresetList;
+            return "硬件解码：" + (Decoders.Count > 0 ? string.Join("、", Decoders.ToArray()) : "无")
+                + " ｜ GPU 缩放：" + (GpuScalers.Count > 0 ? string.Join("、", GpuScalers.ToArray()) : "无")
+                + " ｜ 硬件编码：" + (enc.Count > 0 ? string.Join("、", enc.ToArray()) : "无");
+        }
+    }
 
     internal class SubtitleStyle
     {
@@ -82,6 +144,9 @@ namespace FixVideoTimeLine
         public SubtitleMode DefaultSubtitleMode = SubtitleMode.Burn;
         public SubtitleStyle SubtitleStyle = new SubtitleStyle();
         public int Concurrency = 2;
+        public DecodeModeKind DecodeMode = DecodeModeKind.Auto;
+        public ScaleModeKind ScaleMode = ScaleModeKind.Auto;
+        public BitDepthKind BitDepthMode = BitDepthKind.Auto;
 
         public EncodeSettings Clone()
         {
@@ -108,12 +173,16 @@ namespace FixVideoTimeLine
             s.DefaultSubtitleMode = DefaultSubtitleMode;
             s.SubtitleStyle = SubtitleStyle != null ? SubtitleStyle.Clone() : new SubtitleStyle();
             s.Concurrency = Concurrency;
+            s.DecodeMode = DecodeMode;
+            s.ScaleMode = ScaleMode;
+            s.BitDepthMode = BitDepthMode;
         }
 
         public void Sanitize()
         {
             if (Container != EncodeContainer.Mp4 && Container != EncodeContainer.Mkv) Container = EncodeContainer.Mp4;
-            if (VideoCodec != VideoCodecKind.H264 && VideoCodec != VideoCodecKind.H265) VideoCodec = VideoCodecKind.H265;
+            if (VideoCodec != VideoCodecKind.H264 && VideoCodec != VideoCodecKind.H265
+                && VideoCodec != VideoCodecKind.Copy) VideoCodec = VideoCodecKind.H265;
             if (Hardware != HardwareKind.None && Hardware != HardwareKind.Nvenc && Hardware != HardwareKind.Qsv
                 && Hardware != HardwareKind.Amf && Hardware != HardwareKind.Mf) Hardware = HardwareKind.None;
             if (string.IsNullOrEmpty(ResolutionMode)
@@ -135,8 +204,17 @@ namespace FixVideoTimeLine
                 && DefaultSubtitleMode != SubtitleMode.Soft) DefaultSubtitleMode = SubtitleMode.Burn;
             if (SubtitleStyle == null) SubtitleStyle = new SubtitleStyle();
             SubtitleStyle.Sanitize();
-            if (Concurrency < 2) Concurrency = 2;
+            if (Concurrency < 1) Concurrency = 1;
             if (Concurrency > 5) Concurrency = 5;
+            if (DecodeMode != DecodeModeKind.Auto && DecodeMode != DecodeModeKind.Off
+                && DecodeMode != DecodeModeKind.Cuda && DecodeMode != DecodeModeKind.Qsv
+                && DecodeMode != DecodeModeKind.D3d11va && DecodeMode != DecodeModeKind.D3d12va
+                && DecodeMode != DecodeModeKind.Dxva2 && DecodeMode != DecodeModeKind.Amf)
+                DecodeMode = DecodeModeKind.Auto;
+            if (ScaleMode != ScaleModeKind.Auto && ScaleMode != ScaleModeKind.Cpu && ScaleMode != ScaleModeKind.Gpu)
+                ScaleMode = ScaleModeKind.Auto;
+            if (BitDepthMode != BitDepthKind.Auto && BitDepthMode != BitDepthKind.Eight && BitDepthMode != BitDepthKind.Ten)
+                BitDepthMode = BitDepthKind.Auto;
         }
     }
 
@@ -151,6 +229,215 @@ namespace FixVideoTimeLine
             p.Name = Name;
             p.Settings = Settings != null ? Settings.Clone() : new EncodeSettings();
             return p;
+        }
+    }
+
+    /// <summary>标准 XML 读写辅助：缩进 2 空格、UTF-8、临时文件原子替换；供配置组与队列共用。</summary>
+    internal static class XmlStore
+    {
+        public static XmlDocument NewDoc(string rootName)
+        {
+            var doc = new XmlDocument();
+            XmlElement root = doc.CreateElement(rootName);
+            doc.AppendChild(root);
+            return doc;
+        }
+
+        public static XmlElement Elem(XmlElement parent, string name, string value)
+        {
+            XmlElement e = parent.OwnerDocument.CreateElement(name);
+            if (value != null) e.InnerText = value;
+            parent.AppendChild(e);
+            return e;
+        }
+
+        public static XmlElement Child(XmlElement parent, string name)
+        {
+            if (parent == null) return null;
+            for (XmlNode n = parent.FirstChild; n != null; n = n.NextSibling)
+            {
+                XmlElement e = n as XmlElement;
+                if (e != null && e.Name == name) return e;
+            }
+            return null;
+        }
+
+        public static List<XmlElement> Children(XmlElement parent, string name)
+        {
+            var list = new List<XmlElement>();
+            if (parent == null) return list;
+            for (XmlNode n = parent.FirstChild; n != null; n = n.NextSibling)
+            {
+                XmlElement e = n as XmlElement;
+                if (e != null && e.Name == name) list.Add(e);
+            }
+            return list;
+        }
+
+        public static string Str(XmlElement p, string name, string def)
+        {
+            XmlElement e = Child(p, name);
+            return e == null ? def : e.InnerText;
+        }
+
+        public static int Int(XmlElement p, string name, int def)
+        {
+            int v;
+            return int.TryParse(Str(p, name, ""), NumberStyles.Integer, CultureInfo.InvariantCulture, out v) ? v : def;
+        }
+
+        public static long Long(XmlElement p, string name, long def)
+        {
+            long v;
+            return long.TryParse(Str(p, name, ""), NumberStyles.Integer, CultureInfo.InvariantCulture, out v) ? v : def;
+        }
+
+        public static bool Bool(XmlElement p, string name, bool def)
+        {
+            bool v;
+            return bool.TryParse(Str(p, name, ""), out v) ? v : def;
+        }
+
+        public static double Dbl(XmlElement p, string name, double def)
+        {
+            double v;
+            return double.TryParse(Str(p, name, ""), NumberStyles.Float, CultureInfo.InvariantCulture, out v) ? v : def;
+        }
+
+        public static T EnumVal<T>(XmlElement p, string name, T def) where T : struct
+        {
+            string s = Str(p, name, "");
+            T v;
+            if (s.Length > 0 && Enum.TryParse<T>(s, true, out v)) return v;
+            return def;
+        }
+
+        public static string Num(double d)
+        {
+            return d.ToString("0.######", CultureInfo.InvariantCulture);
+        }
+
+        public static XmlDocument LoadDoc(string path)
+        {
+            var doc = new XmlDocument();
+            doc.Load(path);
+            return doc;
+        }
+
+        /// <summary>写入临时文件后原子替换；失败清理临时文件并向上抛出。</summary>
+        public static void SaveAtomic(XmlDocument doc, string path)
+        {
+            if (doc == null || string.IsNullOrEmpty(path)) throw new ArgumentException("XML 保存路径为空");
+            string tmp = path + ".tmp";
+            try
+            {
+                string dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                var settings = new XmlWriterSettings();
+                settings.Indent = true;
+                settings.IndentChars = "  ";
+                settings.Encoding = new UTF8Encoding(false);
+                using (var w = XmlWriter.Create(tmp, settings)) doc.Save(w);
+                if (File.Exists(path))
+                {
+                    try { File.Replace(tmp, path, null); }
+                    catch (PlatformNotSupportedException) { File.Copy(tmp, path, true); TryDelete(tmp); }
+                    catch (NotSupportedException) { File.Copy(tmp, path, true); TryDelete(tmp); }
+                    catch (IOException) { File.Copy(tmp, path, true); TryDelete(tmp); }
+                }
+                else File.Move(tmp, path);
+            }
+            catch
+            {
+                TryDelete(tmp);
+                throw;
+            }
+        }
+
+        private static void TryDelete(string p)
+        {
+            try { if (File.Exists(p)) File.Delete(p); } catch { }
+        }
+    }
+
+    /// <summary>EncodeSettings 的 XML 读写（枚举写名称，缺失字段取默认值，再由 Sanitize 归一）。</summary>
+    internal static class EncodeSettingsXml
+    {
+        public static void Write(XmlElement parent, EncodeSettings s)
+        {
+            if (s == null) return;
+            XmlElement e = XmlStore.Elem(parent, "Settings", null);
+            XmlStore.Elem(e, "Container", s.Container.ToString());
+            XmlStore.Elem(e, "VideoCodec", s.VideoCodec.ToString());
+            XmlStore.Elem(e, "UseHardware", s.UseHardware ? "true" : "false");
+            XmlStore.Elem(e, "Hardware", s.Hardware.ToString());
+            XmlStore.Elem(e, "ResolutionMode", s.ResolutionMode);
+            XmlStore.Elem(e, "CustomWidth", s.CustomWidth.ToString(CultureInfo.InvariantCulture));
+            XmlStore.Elem(e, "CustomHeight", s.CustomHeight.ToString(CultureInfo.InvariantCulture));
+            XmlStore.Elem(e, "Fps", XmlStore.Num(s.Fps));
+            XmlStore.Elem(e, "BitrateKbps", s.BitrateKbps.ToString(CultureInfo.InvariantCulture));
+            XmlStore.Elem(e, "PresetSoftware", s.PresetSoftware);
+            XmlStore.Elem(e, "PresetHardware", s.PresetHardware);
+            XmlStore.Elem(e, "DefaultAudioCodec", s.DefaultAudioCodec.ToString());
+            XmlStore.Elem(e, "DefaultAudioBitrateKbps", s.DefaultAudioBitrateKbps.ToString(CultureInfo.InvariantCulture));
+            XmlStore.Elem(e, "DefaultSubtitleMode", s.DefaultSubtitleMode.ToString());
+            XmlStore.Elem(e, "Concurrency", s.Concurrency.ToString(CultureInfo.InvariantCulture));
+            XmlStore.Elem(e, "DecodeMode", s.DecodeMode.ToString());
+            XmlStore.Elem(e, "ScaleMode", s.ScaleMode.ToString());
+            XmlStore.Elem(e, "BitDepthMode", s.BitDepthMode.ToString());
+            SubtitleStyle st = s.SubtitleStyle != null ? s.SubtitleStyle : new SubtitleStyle();
+            XmlElement se = XmlStore.Elem(e, "SubtitleStyle", null);
+            XmlStore.Elem(se, "FontName", st.FontName);
+            XmlStore.Elem(se, "FontSize", st.FontSize.ToString(CultureInfo.InvariantCulture));
+            XmlStore.Elem(se, "PrimaryColor", st.PrimaryColor.ToString(CultureInfo.InvariantCulture));
+            XmlStore.Elem(se, "OutlineColor", st.OutlineColor.ToString(CultureInfo.InvariantCulture));
+            XmlStore.Elem(se, "OutlineWidth", XmlStore.Num(st.OutlineWidth));
+            XmlStore.Elem(se, "Shadow", XmlStore.Num(st.Shadow));
+            XmlStore.Elem(se, "Alignment", st.Alignment.ToString(CultureInfo.InvariantCulture));
+            XmlStore.Elem(se, "MarginL", st.MarginL.ToString(CultureInfo.InvariantCulture));
+            XmlStore.Elem(se, "MarginR", st.MarginR.ToString(CultureInfo.InvariantCulture));
+            XmlStore.Elem(se, "MarginV", st.MarginV.ToString(CultureInfo.InvariantCulture));
+        }
+
+        public static EncodeSettings Read(XmlElement parent)
+        {
+            var s = new EncodeSettings();
+            XmlElement e = XmlStore.Child(parent, "Settings");
+            if (e == null) return s;
+            s.Container = XmlStore.EnumVal<EncodeContainer>(e, "Container", s.Container);
+            s.VideoCodec = XmlStore.EnumVal<VideoCodecKind>(e, "VideoCodec", s.VideoCodec);
+            s.UseHardware = XmlStore.Bool(e, "UseHardware", s.UseHardware);
+            s.Hardware = XmlStore.EnumVal<HardwareKind>(e, "Hardware", s.Hardware);
+            s.ResolutionMode = XmlStore.Str(e, "ResolutionMode", s.ResolutionMode);
+            s.CustomWidth = XmlStore.Int(e, "CustomWidth", s.CustomWidth);
+            s.CustomHeight = XmlStore.Int(e, "CustomHeight", s.CustomHeight);
+            s.Fps = XmlStore.Dbl(e, "Fps", s.Fps);
+            s.BitrateKbps = XmlStore.Int(e, "BitrateKbps", s.BitrateKbps);
+            s.PresetSoftware = XmlStore.Str(e, "PresetSoftware", s.PresetSoftware);
+            s.PresetHardware = XmlStore.Str(e, "PresetHardware", s.PresetHardware);
+            s.DefaultAudioCodec = XmlStore.EnumVal<AudioCodecKind>(e, "DefaultAudioCodec", s.DefaultAudioCodec);
+            s.DefaultAudioBitrateKbps = XmlStore.Int(e, "DefaultAudioBitrateKbps", s.DefaultAudioBitrateKbps);
+            s.DefaultSubtitleMode = XmlStore.EnumVal<SubtitleMode>(e, "DefaultSubtitleMode", s.DefaultSubtitleMode);
+            s.Concurrency = XmlStore.Int(e, "Concurrency", s.Concurrency);
+            s.DecodeMode = XmlStore.EnumVal<DecodeModeKind>(e, "DecodeMode", s.DecodeMode);
+            s.ScaleMode = XmlStore.EnumVal<ScaleModeKind>(e, "ScaleMode", s.ScaleMode);
+            s.BitDepthMode = XmlStore.EnumVal<BitDepthKind>(e, "BitDepthMode", s.BitDepthMode);
+            XmlElement se = XmlStore.Child(e, "SubtitleStyle");
+            if (se != null)
+            {
+                SubtitleStyle st = s.SubtitleStyle;
+                st.FontName = XmlStore.Str(se, "FontName", st.FontName);
+                st.FontSize = XmlStore.Int(se, "FontSize", st.FontSize);
+                st.PrimaryColor = XmlStore.Int(se, "PrimaryColor", st.PrimaryColor);
+                st.OutlineColor = XmlStore.Int(se, "OutlineColor", st.OutlineColor);
+                st.OutlineWidth = XmlStore.Dbl(se, "OutlineWidth", st.OutlineWidth);
+                st.Shadow = XmlStore.Dbl(se, "Shadow", st.Shadow);
+                st.Alignment = XmlStore.Int(se, "Alignment", st.Alignment);
+                st.MarginL = XmlStore.Int(se, "MarginL", st.MarginL);
+                st.MarginR = XmlStore.Int(se, "MarginR", st.MarginR);
+                st.MarginV = XmlStore.Int(se, "MarginV", st.MarginV);
+            }
+            return s;
         }
     }
 
@@ -178,12 +465,21 @@ namespace FixVideoTimeLine
             {
                 if (!string.IsNullOrEmpty(path) && File.Exists(path))
                 {
-                    string json = File.ReadAllText(path, Encoding.UTF8);
-                    if (!string.IsNullOrEmpty(json))
+                    XmlDocument doc = XmlStore.LoadDoc(path);
+                    XmlElement root = doc.DocumentElement;
+                    if (root != null && root.Name == "EncodeConfig")
                     {
-                        var ser = new JavaScriptSerializer();
-                        ser.MaxJsonLength = int.MaxValue;
-                        st = ser.Deserialize<EncodeConfigStore>(json);
+                        st = new EncodeConfigStore();
+                        st.CurrentProfile = XmlStore.Str(root, "CurrentProfile", "默认");
+                        XmlElement profiles = XmlStore.Child(root, "Profiles");
+                        List<XmlElement> pes = XmlStore.Children(profiles, "Profile");
+                        for (int i = 0; i < pes.Count; i++)
+                        {
+                            var p = new EncodeProfile();
+                            p.Name = XmlStore.Str(pes[i], "Name", "");
+                            p.Settings = EncodeSettingsXml.Read(pes[i]);
+                            st.Profiles.Add(p);
+                        }
                     }
                 }
             }
@@ -220,46 +516,23 @@ namespace FixVideoTimeLine
             return st;
         }
 
-        /// <summary>保存配置组为 JSON：先写临时文件再原子替换，失败向上抛出（不再静默吞异常）。</summary>
+        /// <summary>保存配置组为标准 XML：先写临时文件再原子替换，失败向上抛出（不再静默吞异常）。</summary>
         public void Save(string path)
         {
             if (string.IsNullOrEmpty(path)) throw new ArgumentException("配置文件路径为空");
-            var ser = new JavaScriptSerializer();
-            ser.MaxJsonLength = int.MaxValue;
-            string json = ser.Serialize(this);
-            string tmp = path + ".tmp";
-            try
+            XmlDocument doc = XmlStore.NewDoc("EncodeConfig");
+            XmlElement root = doc.DocumentElement;
+            XmlStore.Elem(root, "CurrentProfile", CurrentProfile);
+            XmlElement profiles = XmlStore.Elem(root, "Profiles", null);
+            for (int i = 0; i < Profiles.Count; i++)
             {
-                string dir = Path.GetDirectoryName(path);
-                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
-                File.WriteAllText(tmp, json, new UTF8Encoding(false));
-                if (File.Exists(path))
-                {
-                    try { File.Replace(tmp, path, null); }
-                    catch (PlatformNotSupportedException) { File.Copy(tmp, path, true); TryDeleteFile(tmp); }
-                    catch (NotSupportedException) { File.Copy(tmp, path, true); TryDeleteFile(tmp); }
-                    catch (IOException)
-                    {
-                        // 部分文件系统不支持 Replace：回退为覆盖复制（仍保持旧文件可用直到新内容写完）
-                        File.Copy(tmp, path, true);
-                        TryDeleteFile(tmp);
-                    }
-                }
-                else
-                {
-                    File.Move(tmp, path);
-                }
+                EncodeProfile p = Profiles[i];
+                if (p == null) continue;
+                XmlElement pe = XmlStore.Elem(profiles, "Profile", null);
+                XmlStore.Elem(pe, "Name", p.Name);
+                EncodeSettingsXml.Write(pe, p.Settings);
             }
-            catch
-            {
-                TryDeleteFile(tmp);
-                throw;
-            }
-        }
-
-        private static void TryDeleteFile(string p)
-        {
-            try { if (File.Exists(p)) File.Delete(p); } catch { }
+            XmlStore.SaveAtomic(doc, path);
         }
 
         public EncodeProfile Find(string name)
@@ -337,6 +610,12 @@ namespace FixVideoTimeLine
         public string ColorSpace = "";
         public string ColorTransfer = "";
         public string ColorPrimaries = "";
+        public string ColorRange = "";
+        public string ChromaLocation = "";
+        public string SampleAspectRatio = "";
+        public string DisplayAspectRatio = "";
+        public int ChapterCount;
+        public Dictionary<string, string> FormatTags = new Dictionary<string, string>();
         public int Width;
         public int Height;
         public double Fps;
@@ -510,6 +789,8 @@ namespace FixVideoTimeLine
         public string EffectiveTargetPath = "";
         public string NormalizeWarning = "";
         public string HardwareNote = "";
+        /// <summary>本机硬件能力快照（只读引用，不参与 Clone 深拷贝）。</summary>
+        public GpuCapability Capability;
 
         public EncodeTask Clone()
         {
@@ -535,6 +816,7 @@ namespace FixVideoTimeLine
             t.EffectiveTargetPath = EffectiveTargetPath;
             t.NormalizeWarning = NormalizeWarning;
             t.HardwareNote = HardwareNote;
+            t.Capability = Capability;
             return t;
         }
 
@@ -558,6 +840,13 @@ namespace FixVideoTimeLine
             m.ColorSpace = src.ColorSpace;
             m.ColorTransfer = src.ColorTransfer;
             m.ColorPrimaries = src.ColorPrimaries;
+            m.ColorRange = src.ColorRange;
+            m.ChromaLocation = src.ChromaLocation;
+            m.SampleAspectRatio = src.SampleAspectRatio;
+            m.DisplayAspectRatio = src.DisplayAspectRatio;
+            m.ChapterCount = src.ChapterCount;
+            if (src.FormatTags != null)
+                foreach (KeyValuePair<string, string> kv in src.FormatTags) m.FormatTags[kv.Key] = kv.Value;
             m.Width = src.Width;
             m.Height = src.Height;
             m.Fps = src.Fps;
@@ -604,6 +893,25 @@ namespace FixVideoTimeLine
         public bool DoOverwrite = false;
         public List<string> Warnings = new List<string>();
         public string VideoFilterSummary = "";
+        public string GpuPathSummary = "";
+        public int ResolvedBitDepth = 8;
+    }
+
+    /// <summary>一次编码的 GPU 链路计划（纯函数产物；命令构造、界面提示、日志共用，保证显示与实际一致）。</summary>
+    internal class GpuPathPlan
+    {
+        public string Decode = "";            // -hwaccel 值；空 = 软件解码
+        public string DecodeOutputFormat = "";// -hwaccel_output_format 值
+        public string Scaler = "";            // GPU 缩放滤镜名（vpp_qsv / scale_cuda）；空 = CPU 缩放
+        public bool NeedDownload = false;     // 硬件帧需 hwdownload 回内存
+        public string Encoder = "";
+        public int BitDepth = 8;
+        public string PixFmt = "nv12";
+        public bool SetPixFmt = false;
+        public int Tier = 3;                  // 1=全GPU 2=硬编(含硬解混合) 3=全软
+        public string Describe = "";
+        public string Warning = "";
+        public bool FpsPrefixed = false;
     }
 
     // ======================= 规划器（纯函数） =======================
@@ -783,6 +1091,7 @@ namespace FixVideoTimeLine
 
         public static string VideoCodecLabel(VideoCodecKind c)
         {
+            if (c == VideoCodecKind.Copy) return "复制视频流";
             return c == VideoCodecKind.H265 ? "H.265" : "H.264";
         }
 
@@ -905,6 +1214,15 @@ namespace FixVideoTimeLine
             return c == "aac" || c == "mp3" || c == "mp2" || c == "ac3" || c == "eac3" || c == "alac";
         }
 
+        /// <summary>视频流复制到 MP4 时，源视频编码是否为 MP4 可承载的编码。</summary>
+        public static bool IsMp4VideoCopyCompatible(string codec)
+        {
+            if (string.IsNullOrEmpty(codec)) return false;
+            string c = codec.ToLowerInvariant();
+            return c == "h264" || c == "avc" || c == "hevc" || c == "h265"
+                || c == "mpeg4" || c == "mjpeg";
+        }
+
         public static bool IsMp4AudioCopyCompatible(AudioCodecKind codec, string sourceCodec)
         {
             if (codec != AudioCodecKind.Copy) return true;
@@ -988,6 +1306,10 @@ namespace FixVideoTimeLine
             var parts = new List<string>();
             if (audio > 1) parts.Add("多音轨（" + audio.ToString(CultureInfo.InvariantCulture) + " 轨）");
             if (subs > 0) parts.Add("软字幕（" + subs.ToString(CultureInfo.InvariantCulture) + " 条）");
+            // 视频流复制时源编码与 MP4 不兼容 → 必须锁定 MKV（NormalizeTask 会自动切换）
+            if (t.Settings != null && t.Settings.VideoCodec == VideoCodecKind.Copy
+                && t.SourceInfo != null && !IsMp4VideoCopyCompatible(t.SourceInfo.VideoCodec))
+                parts.Add("视频流复制：MP4 不兼容 " + (string.IsNullOrEmpty(t.SourceInfo.VideoCodec) ? "未知编码" : t.SourceInfo.VideoCodec));
             if (parts.Count == 0) return false;
             reason = string.Join(" + ", parts.ToArray());
             return true;
@@ -1029,6 +1351,12 @@ namespace FixVideoTimeLine
 
             // 2) 音轨：偏移要求重编码；MP4 下不兼容的 copy 强制转 AAC
             var warns = new List<string>();
+            if (t.Settings.VideoCodec == VideoCodecKind.Copy && t.Settings.DefaultSubtitleMode == SubtitleMode.Burn)
+            {
+                // 视频流直拷不重编码，烧录（需重渲染）不可能实现
+                t.Settings.DefaultSubtitleMode = SubtitleMode.None;
+                warns.Add("视频流复制不支持烧录字幕，已改为不处理");
+            }
             EncodeContainer cont = t.Settings.Container;
             for (int i = 0; i < t.AudioTracks.Count; i++)
             {
@@ -1291,6 +1619,7 @@ namespace FixVideoTimeLine
         public static string VideoSummary(EncodeTask t)
         {
             if (t == null) return "";
+            if (t.Settings.VideoCodec == VideoCodecKind.Copy) return "视频流复制（不重编码）";
             var s = new List<string>();
             s.Add(VideoCodecLabel(t.Settings.VideoCodec) + (t.Settings.UseHardware ? " 硬" + HardwareLabel(t.Settings.Hardware) : " 软"));
             if (t.Settings.ResolutionMode != "original")
@@ -1359,14 +1688,187 @@ namespace FixVideoTimeLine
                 st.Alignment, st.MarginL, st.MarginR, st.MarginV);
         }
 
+        // ---------------- GPU 链路计划（纯函数，命令/界面/日志共用） ----------------
+
+        public static string DecodeHwaccelName(DecodeModeKind m)
+        {
+            if (m == DecodeModeKind.Cuda) return "cuda";
+            if (m == DecodeModeKind.Qsv) return "qsv";
+            if (m == DecodeModeKind.D3d11va) return "d3d11va";
+            if (m == DecodeModeKind.D3d12va) return "d3d12va";
+            if (m == DecodeModeKind.Dxva2) return "dxva2";
+            if (m == DecodeModeKind.Amf) return "amf";
+            return "";
+        }
+
+        public static DecodeModeKind DecodeModeFromHwaccel(string hw)
+        {
+            if (hw == "cuda") return DecodeModeKind.Cuda;
+            if (hw == "qsv") return DecodeModeKind.Qsv;
+            if (hw == "d3d11va") return DecodeModeKind.D3d11va;
+            if (hw == "d3d12va") return DecodeModeKind.D3d12va;
+            if (hw == "dxva2") return DecodeModeKind.Dxva2;
+            if (hw == "amf") return DecodeModeKind.Amf;
+            return DecodeModeKind.Auto;
+        }
+
+        public static string DecodeOutputFormat(string hw)
+        {
+            if (hw == "cuda") return "cuda";
+            if (hw == "qsv") return "qsv";
+            if (hw == "d3d11va") return "d3d11";
+            if (hw == "d3d12va") return "d3d12";
+            return ""; // dxva2/amf 硬件帧不保留，解码后自动回内存
+        }
+
+        /// <summary>源像素格式是否为 10bit 及以上。</summary>
+        public static bool IsHighBitDepthPixFmt(string pix)
+        {
+            string p = (pix ?? "").ToLowerInvariant();
+            return p.IndexOf("10", StringComparison.Ordinal) >= 0
+                || p.IndexOf("12", StringComparison.Ordinal) >= 0
+                || p.IndexOf("p016", StringComparison.Ordinal) >= 0;
+        }
+
+        /// <summary>烧录字幕等滤镜只能处理内存帧，命中时不能用全 GPU 缩放链。</summary>
+        public static bool NeedsCpuVideoFilter(EncodeTask task)
+        {
+            if (task == null || task.Settings == null) return false;
+            if (task.Settings.DefaultSubtitleMode != SubtitleMode.Burn) return false;
+            if (task.BurnSourceKind == SubKind.External) return !string.IsNullOrEmpty(task.BurnExternalPath);
+            if (task.BurnEmbeddedIndex < 0) return false;
+            string codec = "";
+            if (task.SourceInfo != null && task.BurnEmbeddedIndex < task.SourceInfo.Subtitles.Count)
+                codec = task.SourceInfo.Subtitles[task.BurnEmbeddedIndex].Codec ?? "";
+            return IsTextSubtitleCodec(codec);
+        }
+
+        /// <summary>自动位深：按源像素格式与所选编码链路推荐 8/10bit，不锁定任何一档。</summary>
+        public static int ResolveBitDepth(EncodeTask task, GpuCapability cap, bool forceSoftware)
+        {
+            EncodeSettings st = task.Settings;
+            bool hardware = st.UseHardware && !forceSoftware && st.Hardware != HardwareKind.None;
+            string enc = VideoEncoderName(st.VideoCodec, hardware, st.Hardware);
+            bool wantTen = st.BitDepthMode == BitDepthKind.Ten;
+            if (st.BitDepthMode == BitDepthKind.Auto)
+                wantTen = task.SourceInfo != null && IsHighBitDepthPixFmt(task.SourceInfo.PixFmt);
+            if (!wantTen) return 8;
+            if (st.VideoCodec == VideoCodecKind.H264 && hardware) return 8; // H.264 硬件编码不支持 10bit
+            if (enc == "libx265" || enc == "libx264") return 10;
+            if (cap != null && cap.HasTenBitEncoder(enc)) return 10;
+            if (cap == null && (enc == "hevc_qsv" || enc == "hevc_nvenc")) return 10;
+            return 8;
+        }
+
+        /// <summary>按能力探测结果 + 设置 + 任务特征挑选实际链路。cap 为 null 表示探测未完成，保守走软解。</summary>
+        /// <param name="tier">0=自动；2=降级：去掉硬解/GPU 缩放但保留硬件编码；3=全软（等同 forceSoftware）。</param>
+        public static GpuPathPlan PlanGpuPath(EncodeTask task, GpuCapability cap, bool forceSoftware, int tier = 0)
+        {
+            if (tier == 3) forceSoftware = true;
+            var plan = new GpuPathPlan();
+            EncodeSettings st = task.Settings;
+            if (st.VideoCodec == VideoCodecKind.Copy)
+            {
+                // 视频流直拷：不解码/不缩放/不编码，任何 GPU 链路都不参与
+                plan.Encoder = "copy";
+                plan.Tier = 3;
+                plan.Describe = "视频流复制（-c:v copy，不重编码）";
+                return plan;
+            }
+            bool hardware = st.UseHardware && !forceSoftware && st.Hardware != HardwareKind.None;
+            plan.Encoder = VideoEncoderName(st.VideoCodec, hardware, st.Hardware);
+            plan.BitDepth = ResolveBitDepth(task, cap, forceSoftware);
+            bool cpuFilter = NeedsCpuVideoFilter(task);
+
+            string want = DecodeHwaccelName(st.DecodeMode);
+            if (st.DecodeMode == DecodeModeKind.Auto && cap != null)
+            {
+                // 优先与硬件编码器同家族，尽量组成「解码→缩放→编码」全 GPU 链
+                if (st.Hardware == HardwareKind.Qsv && cap.HasDecoder("qsv")) want = "qsv";
+                else if (st.Hardware == HardwareKind.Nvenc && cap.HasDecoder("cuda")) want = "cuda";
+                else if (cap.HasDecoder("qsv")) want = "qsv";
+                else if (cap.HasDecoder("cuda")) want = "cuda";
+                else if (cap.HasDecoder("d3d11va")) want = "d3d11va";
+                else if (cap.HasDecoder("d3d12va")) want = "d3d12va";
+                else if (cap.HasDecoder("dxva2")) want = "dxva2";
+            }
+            if (tier >= 2) { want = ""; plan.Warning = "GPU 链路失败，已降级（软解 + 硬编码）"; }
+            if (want.Length > 0 && (cap == null || !cap.HasDecoder(want)))
+            {
+                plan.Warning = "硬件解码 " + want + " 不可用，已改用软件解码";
+                want = "";
+            }
+            if (want.Length > 0)
+            {
+                plan.Decode = want;
+                plan.DecodeOutputFormat = DecodeOutputFormat(want);
+            }
+
+            bool gpuWanted = st.ScaleMode != ScaleModeKind.Cpu;
+            if (!cpuFilter && gpuWanted && plan.Decode.Length > 0 && cap != null)
+            {
+                if (plan.Decode == "qsv" && cap.HasScaler("vpp_qsv")) plan.Scaler = "vpp_qsv";
+                else if (plan.Decode == "cuda" && cap.HasScaler("scale_cuda")) plan.Scaler = "scale_cuda";
+            }
+            if (st.ScaleMode == ScaleModeKind.Gpu && plan.Scaler.Length == 0 && plan.Decode.Length > 0)
+                plan.Warning = "当前链路无可用 GPU 缩放，已改用 CPU 缩放";
+
+            // 硬件帧 + CPU 滤镜/CPU 缩放路径必须显式下载回内存
+            if (plan.DecodeOutputFormat.Length > 0 && (cpuFilter || plan.Scaler.Length == 0))
+                plan.NeedDownload = true;
+
+            // CUDA 硬件帧不支持 fps 滤镜，用输出 -r 在编码前丢帧；其余链路一律 fps 前置
+            plan.FpsPrefixed = !(plan.Scaler == "scale_cuda" && !plan.NeedDownload);
+
+            plan.PixFmt = plan.BitDepth == 10
+                ? (plan.Scaler.Length > 0 || hardware ? "p010le" : "yuv420p10le")
+                : (hardware ? "nv12" : "yuv420p");
+            plan.SetPixFmt = hardware && (plan.Encoder.IndexOf("qsv", StringComparison.Ordinal) >= 0
+                || plan.Encoder.IndexOf("nvenc", StringComparison.Ordinal) >= 0
+                || plan.Encoder.IndexOf("amf", StringComparison.Ordinal) >= 0)
+                || plan.BitDepth == 10;
+            if (!hardware && plan.BitDepth != 10) plan.SetPixFmt = false;
+
+            if (plan.Decode.Length > 0 && plan.Scaler.Length > 0 && hardware) plan.Tier = 1;
+            else if (hardware || plan.Decode.Length > 0) plan.Tier = 2;
+            else plan.Tier = 3;
+
+            string dec = plan.Decode.Length > 0 ? (plan.Decode + " 硬解") : "软件解码";
+            string sc = plan.Scaler.Length > 0 ? (plan.Scaler + " GPU 缩放") : "CPU 缩放/滤镜";
+            plan.Describe = dec + " → " + sc + " → " + plan.Encoder + "（" + plan.BitDepth.ToString(CultureInfo.InvariantCulture) + "bit）";
+            return plan;
+        }
+
         public static string VideoEncoderName(VideoCodecKind codec, bool hardware, HardwareKind hw)
         {
+            if (codec == VideoCodecKind.Copy) return "copy";
             if (!hardware) return codec == VideoCodecKind.H265 ? "libx265" : "libx264";
             if (hw == HardwareKind.Nvenc) return codec == VideoCodecKind.H265 ? "hevc_nvenc" : "h264_nvenc";
             if (hw == HardwareKind.Qsv) return codec == VideoCodecKind.H265 ? "hevc_qsv" : "h264_qsv";
             if (hw == HardwareKind.Amf) return codec == VideoCodecKind.H265 ? "hevc_amf" : "h264_amf";
             if (hw == HardwareKind.Mf) return codec == VideoCodecKind.H265 ? "hevc_mf" : "h264_mf";
             return codec == VideoCodecKind.H265 ? "libx265" : "libx264";
+        }
+
+        /// <summary>GPU 缩放滤镜的目标格式（QSV vpp_qsv 用 p010，其余用 p010le/nv12）。</summary>
+        private static string ScaleFormat(GpuPathPlan plan)
+        {
+            if (plan.BitDepth != 10) return "nv12";
+            return plan.Scaler == "vpp_qsv" ? "p010" : "p010le";
+        }
+
+        /// <summary>把 CPU 版 scale=w:h 转成对应 GPU 缩放滤镜，保留宽高与格式转换。</summary>
+        private static string ToGpuScaleFilter(string scale, GpuPathPlan plan)
+        {
+            string wh = scale != null && scale.StartsWith("scale=", StringComparison.Ordinal) ? scale.Substring(6) : "";
+            string[] parts = wh.Split(':');
+            string w = parts.Length > 0 ? parts[0] : "";
+            string h = parts.Length > 1 ? parts[1] : "";
+            if (plan.Scaler == "vpp_qsv")
+                return "vpp_qsv=" + (w.Length > 0 ? "w=" + w + ":" : "")
+                    + (h.Length > 0 ? "h=" + h + ":" : "") + "format=" + ScaleFormat(plan);
+            return "scale_cuda=" + (w.Length > 0 ? "w=" + w + ":" : "")
+                + (h.Length > 0 ? "h=" + h + ":" : "") + "format=" + ScaleFormat(plan);
         }
 
         private static string QsvPresetName(string p)
@@ -1486,14 +1988,19 @@ namespace FixVideoTimeLine
         /// <summary>
         /// 构造一次完整 ffmpeg 命令。任务需先 NormalizeTask 且 EffectiveTargetPath 已确定为本次实际目标。
         /// </summary>
-        public static EncodeCommand BuildCommand(EncodeTask task, bool forceSoftware)
+        public static EncodeCommand BuildCommand(EncodeTask task, bool forceSoftware, int tier = 0)
         {
             var cmd = new EncodeCommand();
             if (task == null) return cmd;
             if (task.Settings == null) task.Settings = new EncodeSettings();
             EncodeSettings st = task.Settings;
             EncodeContainer container = st.Container;
-            bool hardware = st.UseHardware && !forceSoftware && st.Hardware != HardwareKind.None;
+            GpuPathPlan plan = PlanGpuPath(task, task.Capability, forceSoftware, tier);
+            bool copyVideo = st.VideoCodec == VideoCodecKind.Copy;
+            bool hardware = !copyVideo && plan.Encoder != "libx265" && plan.Encoder != "libx264";
+            cmd.GpuPathSummary = plan.Describe;
+            cmd.ResolvedBitDepth = plan.BitDepth;
+            if (!string.IsNullOrEmpty(plan.Warning)) cmd.Warnings.Add(plan.Warning);
 
             bool useOverwrite = task.Overwrite && !task.OverwriteDowngraded;
             string finalPath = task.EffectiveTargetPath;
@@ -1506,6 +2013,11 @@ namespace FixVideoTimeLine
             args.Add("-hide_banner");
             args.Add("-nostdin");
             args.Add("-y");
+            // 硬件解码参数必须位于第一个 -i 之前；只对源视频输入生效
+            if (plan.Decode.Length > 0) { args.Add("-hwaccel"); args.Add(plan.Decode); }
+            if (plan.DecodeOutputFormat.Length > 0) { args.Add("-hwaccel_output_format"); args.Add(plan.DecodeOutputFormat); }
+            // 全 GPU 链下滤镜线程无需占满 CPU
+            if (plan.Tier == 1) { args.Add("-filter_threads"); args.Add("2"); args.Add("-filter_complex_threads"); args.Add("2"); }
             args.Add("-i"); args.Add(task.SourcePath);
 
             // ---- 外部音轨输入 ----
@@ -1529,10 +2041,17 @@ namespace FixVideoTimeLine
                 }
             }
 
-            // ---- 视频滤镜（缩放 + 烧录字幕） ----
+            // ---- 视频滤镜（硬件帧下载 → fps 前置 → 缩放 → 烧录字幕）；视频流复制时全部跳过 ----
             var vf = new List<string>();
+            if (!copyVideo)
+            {
+            if (plan.NeedDownload) { vf.Add("hwdownload"); vf.Add("format=" + plan.PixFmt); }
+            // 先丢帧再缩放：120fps → 30fps 可省掉 3/4 的缩放/滤镜工作量
+            if (plan.FpsPrefixed && st.Fps > 0)
+                vf.Add("fps=" + st.Fps.ToString("0.###", CultureInfo.InvariantCulture));
             string scale = BuildScaleFilter(task);
-            if (scale != null) vf.Add(scale);
+            if (scale != null) vf.Add(plan.Scaler.Length > 0 ? ToGpuScaleFilter(scale, plan) : scale);
+            else if (plan.Scaler.Length > 0) vf.Add(plan.Scaler + "=format=" + ScaleFormat(plan));
 
             bool doBurn = st.DefaultSubtitleMode == SubtitleMode.Burn;
             if (doBurn)
@@ -1585,7 +2104,9 @@ namespace FixVideoTimeLine
                 }
             }
 
-            // ---- 音频滤镜（偏移） ----
+            }
+
+            // ---- 音频滤镜（偏移；视频流复制时仍可用） ----
             var filterParts = new List<string>();
             if (vf.Count > 0)
             {
@@ -1709,13 +2230,19 @@ namespace FixVideoTimeLine
             }
 
             // ---- 视频编码参数 ----
-            string enc = VideoEncoderName(st.VideoCodec, hardware, st.Hardware);
+            string enc = plan.Encoder;
             args.Add("-c:v"); args.Add(enc);
-            if (st.VideoCodec == VideoCodecKind.H265 && container == EncodeContainer.Mp4)
+            if (plan.SetPixFmt) { args.Add("-pix_fmt"); args.Add(plan.PixFmt); }
+            bool needHvc1 = container == EncodeContainer.Mp4
+                && (st.VideoCodec == VideoCodecKind.H265
+                    || (copyVideo && task.SourceInfo != null
+                        && (task.SourceInfo.VideoCodec == "hevc" || task.SourceInfo.VideoCodec == "h265")));
+            if (needHvc1) { args.Add("-tag:v"); args.Add("hvc1"); }
+            if (copyVideo)
             {
-                args.Add("-tag:v"); args.Add("hvc1");
+                // 视频流直拷：不设预设、码率、帧率、像素格式
             }
-            if (hardware)
+            else if (hardware)
             {
                 if (st.Hardware == HardwareKind.Nvenc)
                 {
@@ -1726,6 +2253,7 @@ namespace FixVideoTimeLine
                 {
                     string p = IsHardwarePreset(st.PresetHardware) ? st.PresetHardware : "p4";
                     args.Add("-preset"); args.Add(QsvPresetName(p));
+                    // 像素格式由 GPU 链路计划统一给出（QSV 对默认像素格式敏感，HEVC 尤其如此）
                 }
                 else if (st.Hardware == HardwareKind.Amf)
                 {
@@ -1739,15 +2267,18 @@ namespace FixVideoTimeLine
                 string p = IsSoftwarePreset(st.PresetSoftware) ? st.PresetSoftware : "medium";
                 args.Add("-preset"); args.Add(p);
             }
-            int br = st.BitrateKbps;
-            if (br < 16) br = 16;
-            string brStr = br.ToString(CultureInfo.InvariantCulture) + "k";
-            args.Add("-b:v"); args.Add(brStr);
-            args.Add("-maxrate"); args.Add(brStr);
-            args.Add("-bufsize"); args.Add((br * 2).ToString(CultureInfo.InvariantCulture) + "k");
-            if (st.Fps > 0)
+            if (!copyVideo)
             {
-                args.Add("-r"); args.Add(st.Fps.ToString("0.###", CultureInfo.InvariantCulture));
+                int br = st.BitrateKbps;
+                if (br < 16) br = 16;
+                string brStr = br.ToString(CultureInfo.InvariantCulture) + "k";
+                args.Add("-b:v"); args.Add(brStr);
+                args.Add("-maxrate"); args.Add(brStr);
+                args.Add("-bufsize"); args.Add((br * 2).ToString(CultureInfo.InvariantCulture) + "k");
+                if (st.Fps > 0)
+                {
+                    args.Add("-r"); args.Add(st.Fps.ToString("0.###", CultureInfo.InvariantCulture));
+                }
             }
 
             // ---- 音频编码参数 ----
@@ -1781,8 +2312,56 @@ namespace FixVideoTimeLine
                 args.Add("-c:s:" + j.ToString(CultureInfo.InvariantCulture)); args.Add("copy");
             }
 
+            AddSourceMetadata(args, cmd, task, keptAudio, container);
             args.Add(cmd.WritePath);
             return cmd;
+        }
+
+        /// <summary>色彩参数白名单：只接受字母数字/下划线/连字符，避免源 metadata 破坏命令行。</summary>
+        private static void AddColorArg(List<string> args, string opt, string value)
+        {
+            string v = (value ?? "").Trim();
+            if (v.Length == 0 || v.Length > 32) return;
+            for (int i = 0; i < v.Length; i++)
+            {
+                char c = v[i];
+                if (!char.IsLetterOrDigit(c) && c != '_' && c != '-') return;
+            }
+            args.Add(opt); args.Add(v);
+        }
+
+        /// <summary>
+        /// 按源文件参数显式写回色彩/章节/轨元数据。ffmpeg 默认会重写或丢失这些字段，
+        /// 故这里「源里有才写、值原样」，不新增、不改写、不删除；无该字段时不下发参数。
+        /// </summary>
+        private static void AddSourceMetadata(List<string> args, EncodeCommand cmd, EncodeTask task,
+            List<AudioTrackPlan> keptAudio, EncodeContainer container)
+        {
+            MediaInfo mi = task.SourceInfo;
+            if (mi == null || !mi.Probed) return;
+            AddColorArg(args, "-color_primaries", mi.ColorPrimaries);
+            AddColorArg(args, "-color_trc", mi.ColorTransfer);
+            AddColorArg(args, "-colorspace", mi.ColorSpace);
+            AddColorArg(args, "-color_range", mi.ColorRange);
+            args.Add("-map_metadata"); args.Add("0");
+            args.Add("-map_chapters"); args.Add("0");
+            for (int k = 0; k < keptAudio.Count; k++)
+            {
+                AudioTrackPlan a = keptAudio[k];
+                if (a.IsExternal) continue;
+                AudioStreamInfo si = null;
+                if (mi.Audio != null)
+                    for (int i = 0; i < mi.Audio.Count; i++)
+                        if (mi.Audio[i].Index == a.SourceIndex) { si = mi.Audio[i]; break; }
+                if (si == null) continue;
+                string sel = "-metadata:s:a:" + k.ToString(CultureInfo.InvariantCulture);
+                if (!string.IsNullOrEmpty(si.Language)) { args.Add(sel); args.Add("language=" + si.Language); }
+                if (!string.IsNullOrEmpty(si.Title)) { args.Add(sel); args.Add("title=" + si.Title); }
+            }
+            if (container == EncodeContainer.Mp4) { args.Add("-movflags"); args.Add("+faststart"); }
+            if (container == EncodeContainer.Mp4
+                && (!string.IsNullOrEmpty(mi.ColorPrimaries) || !string.IsNullOrEmpty(mi.ColorTransfer)))
+                cmd.Warnings.Add("色彩原色/传递特性已按源写回；MP4 容器可能无法完整读回（MKV 无此限制）");
         }
 
         /// <summary>构造字幕抽取命令（嵌入文本字幕 → 临时 srt/ass）。</summary>
@@ -1800,4 +2379,514 @@ namespace FixVideoTimeLine
             return a;
         }
     }
+
+    // ======================= 队列 XML（手工保存/读取） =======================
+
+    internal class QueueSnapshotItem
+    {
+        public QueueItemState State = QueueItemState.NotStarted;
+        public int Progress;
+        public string DoneSuffix = "";
+        public EncodeTask Task = new EncodeTask();
+    }
+
+    /// <summary>任务完整快照的 XML 读写（路径/设置/媒体信息/音轨计划/烧录与软字幕/派生状态）。</summary>
+    internal static class TaskXml
+    {
+        public static void Write(XmlElement parent, EncodeTask t)
+        {
+            if (t == null) return;
+            XmlElement e = XmlStore.Elem(parent, "Task", null);
+            XmlStore.Elem(e, "SourcePath", t.SourcePath);
+            XmlStore.Elem(e, "TargetPath", t.TargetPath);
+            XmlStore.Elem(e, "TargetPathManual", t.TargetPathManual ? "true" : "false");
+            XmlStore.Elem(e, "Overwrite", t.Overwrite ? "true" : "false");
+            XmlStore.Elem(e, "SkipIfExists", t.SkipIfExists ? "true" : "false");
+            XmlStore.Elem(e, "AutoSwitchedToMkv", t.AutoSwitchedToMkv ? "true" : "false");
+            XmlStore.Elem(e, "ContainerNote", t.ContainerNote);
+            XmlStore.Elem(e, "OverwriteDowngraded", t.OverwriteDowngraded ? "true" : "false");
+            XmlStore.Elem(e, "EffectiveTargetPath", t.EffectiveTargetPath);
+            XmlStore.Elem(e, "NormalizeWarning", t.NormalizeWarning);
+            XmlStore.Elem(e, "HardwareNote", t.HardwareNote);
+            XmlStore.Elem(e, "BurnSourceKind", t.BurnSourceKind.ToString());
+            XmlStore.Elem(e, "BurnEmbeddedIndex", t.BurnEmbeddedIndex.ToString(CultureInfo.InvariantCulture));
+            XmlStore.Elem(e, "BurnExternalPath", t.BurnExternalPath);
+            XmlStore.Elem(e, "BurnOffsetSeconds", XmlStore.Num(t.BurnOffsetSeconds));
+            EncodeSettingsXml.Write(e, t.Settings);
+            WriteMediaInfo(e, t.SourceInfo);
+            WriteAudioTracks(e, t.AudioTracks);
+            WriteSoft(e, t.SoftSubtitles);
+        }
+
+        public static EncodeTask Read(XmlElement parent)
+        {
+            var t = new EncodeTask();
+            XmlElement e = XmlStore.Child(parent, "Task");
+            if (e == null) return t;
+            t.SourcePath = XmlStore.Str(e, "SourcePath", t.SourcePath);
+            t.TargetPath = XmlStore.Str(e, "TargetPath", t.TargetPath);
+            t.TargetPathManual = XmlStore.Bool(e, "TargetPathManual", t.TargetPathManual);
+            t.Overwrite = XmlStore.Bool(e, "Overwrite", t.Overwrite);
+            t.SkipIfExists = XmlStore.Bool(e, "SkipIfExists", t.SkipIfExists);
+            t.AutoSwitchedToMkv = XmlStore.Bool(e, "AutoSwitchedToMkv", t.AutoSwitchedToMkv);
+            t.ContainerNote = XmlStore.Str(e, "ContainerNote", t.ContainerNote);
+            t.OverwriteDowngraded = XmlStore.Bool(e, "OverwriteDowngraded", t.OverwriteDowngraded);
+            t.EffectiveTargetPath = XmlStore.Str(e, "EffectiveTargetPath", t.EffectiveTargetPath);
+            t.NormalizeWarning = XmlStore.Str(e, "NormalizeWarning", t.NormalizeWarning);
+            t.HardwareNote = XmlStore.Str(e, "HardwareNote", t.HardwareNote);
+            t.BurnSourceKind = XmlStore.EnumVal<SubKind>(e, "BurnSourceKind", t.BurnSourceKind);
+            t.BurnEmbeddedIndex = XmlStore.Int(e, "BurnEmbeddedIndex", t.BurnEmbeddedIndex);
+            t.BurnExternalPath = XmlStore.Str(e, "BurnExternalPath", t.BurnExternalPath);
+            t.BurnOffsetSeconds = XmlStore.Dbl(e, "BurnOffsetSeconds", t.BurnOffsetSeconds);
+            t.Settings = EncodeSettingsXml.Read(e);
+            t.SourceInfo = ReadMediaInfo(e);
+            t.AudioTracks = ReadAudioTracks(e);
+            t.SoftSubtitles = ReadSoft(e);
+            return t;
+        }
+
+        private static void WriteMediaInfo(XmlElement parent, MediaInfo m)
+        {
+            XmlElement e = XmlStore.Elem(parent, "SourceInfo", null);
+            if (m == null) return;
+            XmlStore.Elem(e, "Probed", m.Probed ? "true" : "false");
+            XmlStore.Elem(e, "ProbeError", m.ProbeError);
+            XmlStore.Elem(e, "FormatName", m.FormatName);
+            XmlStore.Elem(e, "FormatLongName", m.FormatLongName);
+            XmlStore.Elem(e, "DurationSeconds", XmlStore.Num(m.DurationSeconds));
+            XmlStore.Elem(e, "SizeBytes", m.SizeBytes.ToString(CultureInfo.InvariantCulture));
+            XmlStore.Elem(e, "BitRate", m.BitRate.ToString(CultureInfo.InvariantCulture));
+            XmlStore.Elem(e, "VideoCodec", m.VideoCodec);
+            XmlStore.Elem(e, "VideoProfile", m.VideoProfile);
+            XmlStore.Elem(e, "VideoLevel", m.VideoLevel.ToString(CultureInfo.InvariantCulture));
+            XmlStore.Elem(e, "PixFmt", m.PixFmt);
+            XmlStore.Elem(e, "VideoBitRate", m.VideoBitRate.ToString(CultureInfo.InvariantCulture));
+            XmlStore.Elem(e, "FrameCount", m.FrameCount.ToString(CultureInfo.InvariantCulture));
+            XmlStore.Elem(e, "ColorSpace", m.ColorSpace);
+            XmlStore.Elem(e, "ColorTransfer", m.ColorTransfer);
+            XmlStore.Elem(e, "ColorPrimaries", m.ColorPrimaries);
+            XmlStore.Elem(e, "ColorRange", m.ColorRange);
+            XmlStore.Elem(e, "ChromaLocation", m.ChromaLocation);
+            XmlStore.Elem(e, "SampleAspectRatio", m.SampleAspectRatio);
+            XmlStore.Elem(e, "DisplayAspectRatio", m.DisplayAspectRatio);
+            XmlStore.Elem(e, "ChapterCount", m.ChapterCount.ToString(CultureInfo.InvariantCulture));
+            XmlStore.Elem(e, "Width", m.Width.ToString(CultureInfo.InvariantCulture));
+            XmlStore.Elem(e, "Height", m.Height.ToString(CultureInfo.InvariantCulture));
+            XmlStore.Elem(e, "Fps", XmlStore.Num(m.Fps));
+            XmlElement tags = XmlStore.Elem(e, "FormatTags", null);
+            if (m.FormatTags != null)
+                foreach (KeyValuePair<string, string> kv in m.FormatTags)
+                {
+                    XmlElement tag = XmlStore.Elem(tags, "Tag", null);
+                    tag.SetAttribute("Key", kv.Key);
+                    tag.SetAttribute("Value", kv.Value ?? "");
+                }
+            XmlElement au = XmlStore.Elem(e, "AudioStreams", null);
+            if (m.Audio != null)
+                for (int i = 0; i < m.Audio.Count; i++)
+                {
+                    AudioStreamInfo a = m.Audio[i];
+                    XmlElement ae = XmlStore.Elem(au, "AudioStream", null);
+                    XmlStore.Elem(ae, "Index", a.Index.ToString(CultureInfo.InvariantCulture));
+                    XmlStore.Elem(ae, "Codec", a.Codec);
+                    XmlStore.Elem(ae, "Profile", a.Profile);
+                    XmlStore.Elem(ae, "Channels", a.Channels.ToString(CultureInfo.InvariantCulture));
+                    XmlStore.Elem(ae, "ChannelLayout", a.ChannelLayout);
+                    XmlStore.Elem(ae, "SampleRate", a.SampleRate.ToString(CultureInfo.InvariantCulture));
+                    XmlStore.Elem(ae, "BitRate", a.BitRate.ToString(CultureInfo.InvariantCulture));
+                    XmlStore.Elem(ae, "Language", a.Language);
+                    XmlStore.Elem(ae, "Title", a.Title);
+                }
+            XmlElement su = XmlStore.Elem(e, "SubtitleStreams", null);
+            if (m.Subtitles != null)
+                for (int i = 0; i < m.Subtitles.Count; i++)
+                {
+                    SubtitleStreamInfo si = m.Subtitles[i];
+                    XmlElement se = XmlStore.Elem(su, "SubtitleStream", null);
+                    XmlStore.Elem(se, "Index", si.Index.ToString(CultureInfo.InvariantCulture));
+                    XmlStore.Elem(se, "Codec", si.Codec);
+                    XmlStore.Elem(se, "Language", si.Language);
+                    XmlStore.Elem(se, "Title", si.Title);
+                    XmlStore.Elem(se, "IsDefault", si.IsDefault ? "true" : "false");
+                }
+        }
+
+        private static MediaInfo ReadMediaInfo(XmlElement parent)
+        {
+            var m = new MediaInfo();
+            XmlElement e = XmlStore.Child(parent, "SourceInfo");
+            if (e == null) return m;
+            m.Probed = XmlStore.Bool(e, "Probed", m.Probed);
+            m.ProbeError = XmlStore.Str(e, "ProbeError", m.ProbeError);
+            m.FormatName = XmlStore.Str(e, "FormatName", m.FormatName);
+            m.FormatLongName = XmlStore.Str(e, "FormatLongName", m.FormatLongName);
+            m.DurationSeconds = XmlStore.Dbl(e, "DurationSeconds", m.DurationSeconds);
+            m.SizeBytes = XmlStore.Long(e, "SizeBytes", m.SizeBytes);
+            m.BitRate = XmlStore.Long(e, "BitRate", m.BitRate);
+            m.VideoCodec = XmlStore.Str(e, "VideoCodec", m.VideoCodec);
+            m.VideoProfile = XmlStore.Str(e, "VideoProfile", m.VideoProfile);
+            m.VideoLevel = XmlStore.Int(e, "VideoLevel", m.VideoLevel);
+            m.PixFmt = XmlStore.Str(e, "PixFmt", m.PixFmt);
+            m.VideoBitRate = XmlStore.Long(e, "VideoBitRate", m.VideoBitRate);
+            m.FrameCount = XmlStore.Long(e, "FrameCount", m.FrameCount);
+            m.ColorSpace = XmlStore.Str(e, "ColorSpace", m.ColorSpace);
+            m.ColorTransfer = XmlStore.Str(e, "ColorTransfer", m.ColorTransfer);
+            m.ColorPrimaries = XmlStore.Str(e, "ColorPrimaries", m.ColorPrimaries);
+            m.ColorRange = XmlStore.Str(e, "ColorRange", m.ColorRange);
+            m.ChromaLocation = XmlStore.Str(e, "ChromaLocation", m.ChromaLocation);
+            m.SampleAspectRatio = XmlStore.Str(e, "SampleAspectRatio", m.SampleAspectRatio);
+            m.DisplayAspectRatio = XmlStore.Str(e, "DisplayAspectRatio", m.DisplayAspectRatio);
+            m.ChapterCount = XmlStore.Int(e, "ChapterCount", m.ChapterCount);
+            m.Width = XmlStore.Int(e, "Width", m.Width);
+            m.Height = XmlStore.Int(e, "Height", m.Height);
+            m.Fps = XmlStore.Dbl(e, "Fps", m.Fps);
+            XmlElement tags = XmlStore.Child(e, "FormatTags");
+            List<XmlElement> tagList = XmlStore.Children(tags, "Tag");
+            for (int i = 0; i < tagList.Count; i++)
+            {
+                string k = tagList[i].GetAttribute("Key");
+                if (k.Length > 0) m.FormatTags[k] = tagList[i].GetAttribute("Value");
+            }
+            XmlElement au = XmlStore.Child(e, "AudioStreams");
+            List<XmlElement> al = XmlStore.Children(au, "AudioStream");
+            for (int i = 0; i < al.Count; i++)
+            {
+                var a = new AudioStreamInfo();
+                a.Index = XmlStore.Int(al[i], "Index", i);
+                a.Codec = XmlStore.Str(al[i], "Codec", a.Codec);
+                a.Profile = XmlStore.Str(al[i], "Profile", a.Profile);
+                a.Channels = XmlStore.Int(al[i], "Channels", a.Channels);
+                a.ChannelLayout = XmlStore.Str(al[i], "ChannelLayout", a.ChannelLayout);
+                a.SampleRate = XmlStore.Int(al[i], "SampleRate", a.SampleRate);
+                a.BitRate = XmlStore.Long(al[i], "BitRate", a.BitRate);
+                a.Language = XmlStore.Str(al[i], "Language", a.Language);
+                a.Title = XmlStore.Str(al[i], "Title", a.Title);
+                m.Audio.Add(a);
+            }
+            XmlElement su = XmlStore.Child(e, "SubtitleStreams");
+            List<XmlElement> sl = XmlStore.Children(su, "SubtitleStream");
+            for (int i = 0; i < sl.Count; i++)
+            {
+                var si = new SubtitleStreamInfo();
+                si.Index = XmlStore.Int(sl[i], "Index", i);
+                si.Codec = XmlStore.Str(sl[i], "Codec", si.Codec);
+                si.Language = XmlStore.Str(sl[i], "Language", si.Language);
+                si.Title = XmlStore.Str(sl[i], "Title", si.Title);
+                si.IsDefault = XmlStore.Bool(sl[i], "IsDefault", si.IsDefault);
+                m.Subtitles.Add(si);
+            }
+            return m;
+        }
+
+        private static void WriteAudioTracks(XmlElement parent, List<AudioTrackPlan> list)
+        {
+            XmlElement e = XmlStore.Elem(parent, "AudioTracks", null);
+            if (list == null) return;
+            for (int i = 0; i < list.Count; i++)
+            {
+                AudioTrackPlan a = list[i];
+                XmlElement ae = XmlStore.Elem(e, "AudioTrack", null);
+                XmlStore.Elem(ae, "IsExternal", a.IsExternal ? "true" : "false");
+                XmlStore.Elem(ae, "SourceIndex", a.SourceIndex.ToString(CultureInfo.InvariantCulture));
+                XmlStore.Elem(ae, "ExternalPath", a.ExternalPath);
+                XmlStore.Elem(ae, "DisplayName", a.DisplayName);
+                XmlStore.Elem(ae, "SourceCodec", a.SourceCodec);
+                XmlStore.Elem(ae, "Keep", a.Keep ? "true" : "false");
+                XmlStore.Elem(ae, "Codec", a.Codec.ToString());
+                XmlStore.Elem(ae, "BitrateKbps", a.BitrateKbps.ToString(CultureInfo.InvariantCulture));
+                XmlStore.Elem(ae, "SourceSampleRate", a.SourceSampleRate.ToString(CultureInfo.InvariantCulture));
+                XmlStore.Elem(ae, "SampleRateHz", a.SampleRateHz.ToString(CultureInfo.InvariantCulture));
+                XmlStore.Elem(ae, "OffsetSeconds", XmlStore.Num(a.OffsetSeconds));
+                XmlStore.Elem(ae, "Note", a.Note);
+            }
+        }
+
+        private static List<AudioTrackPlan> ReadAudioTracks(XmlElement parent)
+        {
+            var list = new List<AudioTrackPlan>();
+            XmlElement e = XmlStore.Child(parent, "AudioTracks");
+            List<XmlElement> al = XmlStore.Children(e, "AudioTrack");
+            for (int i = 0; i < al.Count; i++)
+            {
+                var a = new AudioTrackPlan();
+                a.IsExternal = XmlStore.Bool(al[i], "IsExternal", a.IsExternal);
+                a.SourceIndex = XmlStore.Int(al[i], "SourceIndex", a.SourceIndex);
+                a.ExternalPath = XmlStore.Str(al[i], "ExternalPath", a.ExternalPath);
+                a.DisplayName = XmlStore.Str(al[i], "DisplayName", a.DisplayName);
+                a.SourceCodec = XmlStore.Str(al[i], "SourceCodec", a.SourceCodec);
+                a.Keep = XmlStore.Bool(al[i], "Keep", a.Keep);
+                a.Codec = XmlStore.EnumVal<AudioCodecKind>(al[i], "Codec", a.Codec);
+                a.BitrateKbps = XmlStore.Int(al[i], "BitrateKbps", a.BitrateKbps);
+                a.SourceSampleRate = XmlStore.Int(al[i], "SourceSampleRate", a.SourceSampleRate);
+                a.SampleRateHz = XmlStore.Int(al[i], "SampleRateHz", a.SampleRateHz);
+                a.OffsetSeconds = XmlStore.Dbl(al[i], "OffsetSeconds", a.OffsetSeconds);
+                a.Note = XmlStore.Str(al[i], "Note", a.Note);
+                list.Add(a);
+            }
+            return list;
+        }
+
+        private static void WriteSoft(XmlElement parent, List<SubtitleTrackPlan> list)
+        {
+            XmlElement e = XmlStore.Elem(parent, "SoftSubtitles", null);
+            if (list == null) return;
+            for (int i = 0; i < list.Count; i++)
+            {
+                SubtitleTrackPlan sp = list[i];
+                XmlElement se = XmlStore.Elem(e, "SubtitleTrack", null);
+                XmlStore.Elem(se, "IsExternal", sp.IsExternal ? "true" : "false");
+                XmlStore.Elem(se, "SourceIndex", sp.SourceIndex.ToString(CultureInfo.InvariantCulture));
+                XmlStore.Elem(se, "ExternalPath", sp.ExternalPath);
+                XmlStore.Elem(se, "DisplayName", sp.DisplayName);
+                XmlStore.Elem(se, "SourceCodec", sp.SourceCodec);
+                XmlStore.Elem(se, "Keep", sp.Keep ? "true" : "false");
+                XmlStore.Elem(se, "OffsetSeconds", XmlStore.Num(sp.OffsetSeconds));
+                XmlStore.Elem(se, "Note", sp.Note);
+            }
+        }
+
+        private static List<SubtitleTrackPlan> ReadSoft(XmlElement parent)
+        {
+            var list = new List<SubtitleTrackPlan>();
+            XmlElement e = XmlStore.Child(parent, "SoftSubtitles");
+            List<XmlElement> sl = XmlStore.Children(e, "SubtitleTrack");
+            for (int i = 0; i < sl.Count; i++)
+            {
+                var sp = new SubtitleTrackPlan();
+                sp.IsExternal = XmlStore.Bool(sl[i], "IsExternal", sp.IsExternal);
+                sp.SourceIndex = XmlStore.Int(sl[i], "SourceIndex", sp.SourceIndex);
+                sp.ExternalPath = XmlStore.Str(sl[i], "ExternalPath", sp.ExternalPath);
+                sp.DisplayName = XmlStore.Str(sl[i], "DisplayName", sp.DisplayName);
+                sp.SourceCodec = XmlStore.Str(sl[i], "SourceCodec", sp.SourceCodec);
+                sp.Keep = XmlStore.Bool(sl[i], "Keep", sp.Keep);
+                sp.OffsetSeconds = XmlStore.Dbl(sl[i], "OffsetSeconds", sp.OffsetSeconds);
+                sp.Note = XmlStore.Str(sl[i], "Note", sp.Note);
+                list.Add(sp);
+            }
+            return list;
+        }
+    }
+
+    /// <summary>队列 XML：手工保存到 queue.xml、手工读取；读取时校验并归一状态标记位。</summary>
+    internal static class QueueXml
+    {
+        public static void Save(string path, List<QueueSnapshotItem> items, string version)
+        {
+            XmlDocument doc = XmlStore.NewDoc("EncodeQueue");
+            XmlElement root = doc.DocumentElement;
+            XmlStore.Elem(root, "Version", version);
+            XmlStore.Elem(root, "SavedAt", DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture));
+            XmlElement listNode = XmlStore.Elem(root, "Items", null);
+            for (int i = 0; i < items.Count; i++)
+            {
+                QueueSnapshotItem it = items[i];
+                if (it == null || it.Task == null) continue;
+                XmlElement ie = XmlStore.Elem(listNode, "Item", null);
+                XmlStore.Elem(ie, "State", it.State.ToString());
+                XmlStore.Elem(ie, "Progress", it.Progress.ToString(CultureInfo.InvariantCulture));
+                XmlStore.Elem(ie, "DoneSuffix", it.DoneSuffix ?? "");
+                TaskXml.Write(ie, it.Task);
+            }
+            XmlStore.SaveAtomic(doc, path);
+        }
+
+        public static List<QueueSnapshotItem> Load(string path, out int badCount)
+        {
+            var list = new List<QueueSnapshotItem>();
+            badCount = 0;
+            XmlDocument doc = XmlStore.LoadDoc(path);
+            XmlElement root = doc.DocumentElement;
+            if (root == null || root.Name != "EncodeQueue") { badCount = 1; return list; }
+            XmlElement items = XmlStore.Child(root, "Items");
+            List<XmlElement> ies = XmlStore.Children(items, "Item");
+            for (int i = 0; i < ies.Count; i++)
+            {
+                try
+                {
+                    var it = new QueueSnapshotItem();
+                    it.State = XmlStore.EnumVal<QueueItemState>(ies[i], "State", QueueItemState.NotStarted);
+                    // 读取时不可能仍在编码：归一为未开始，下次点开始即可继续
+                    if (it.State == QueueItemState.Encoding) it.State = QueueItemState.NotStarted;
+                    it.Progress = XmlStore.Int(ies[i], "Progress", 0);
+                    it.DoneSuffix = XmlStore.Str(ies[i], "DoneSuffix", "");
+                    it.Task = TaskXml.Read(ies[i]);
+                    if (it.Task == null || string.IsNullOrEmpty(it.Task.SourcePath)
+                        || it.Task.SourceInfo == null || !it.Task.SourceInfo.Probed
+                        || !File.Exists(it.Task.SourcePath)) { badCount++; continue; }
+                    list.Add(it);
+                }
+                catch { badCount++; }
+            }
+            return list;
+        }
+    }
+
+
+    // ======================= 同目录字幕自动匹配（v2.2） =======================
+
+    internal static class SubtitleMatcher
+    {
+        /// <summary>「高度相似」阈值：字幕名去掉源名主体后剩余字符数上限。</summary>
+        public const int MaxExtraChars = 12;
+
+        private class Candidate
+        {
+            public string Path = "";
+            public int Extra;
+        }
+
+        public static bool IsBurnSubtitleExt(string ext)
+        {
+            if (string.IsNullOrEmpty(ext)) return false;
+            string e = ext.ToLowerInvariant();
+            for (int i = 0; i < AppConfig.SubtitleBurnExt.Length; i++)
+                if (AppConfig.SubtitleBurnExt[i] == e) return true;
+            return false;
+        }
+
+        /// <summary>软字幕计划用的源编码名（由扩展名推断）。</summary>
+        public static string SubtitleCodecFromExt(string ext)
+        {
+            string e = (ext ?? "").ToLowerInvariant();
+            if (e == ".ass") return "ass";
+            if (e == ".ssa") return "ssa";
+            if (e == ".vtt") return "webvtt";
+            if (e == ".smi" || e == ".sami") return "sami";
+            if (e == ".mpl2") return "mpl2";
+            if (e == ".jss") return "jacosub";
+            if (e == ".pjs") return "pjs";
+            if (e == ".stl") return "stl";
+            if (e == ".sub") return "microdvd";
+            return "subrip";
+        }
+
+        /// <summary>
+        /// .sub 有文本（MicroDVD/SubViewer）与位图（VobSub）两种；位图不能烧录，
+        /// 这里读文件头判定：含 NUL 或可打印字符占比过低即视为位图并排除。
+        /// </summary>
+        public static bool IsTextSubtitleFile(string path)
+        {
+            try
+            {
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    byte[] buf = new byte[4096];
+                    int n = fs.Read(buf, 0, buf.Length);
+                    if (n == 0) return false;
+                    int printable = 0;
+                    for (int i = 0; i < n; i++)
+                    {
+                        byte b = buf[i];
+                        if (b == 0) return false;
+                        if (b >= 32 || b == 10 || b == 13 || b == 9) printable++;
+                    }
+                    return printable * 10 >= n * 8;
+                }
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// 同目录字幕候选（不递归）。规则：字幕文件名包含源名主体，
+        /// 去掉主体后的剩余字符数 ≤ MaxExtraChars，且剩余部分不含其它视频文件名主体。
+        /// 排序：剩余字符数升序、文件名字典序（完全一致 → 前缀标签 → 相似度依次靠前）。
+        /// </summary>
+        public static List<string> FindSubtitleCandidates(string videoPath)
+        {
+            var result = new List<string>();
+            if (string.IsNullOrEmpty(videoPath)) return result;
+            string dir = "";
+            string stem = "";
+            try
+            {
+                dir = Path.GetDirectoryName(videoPath);
+                stem = Path.GetFileNameWithoutExtension(videoPath);
+            }
+            catch { return result; }
+            if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(stem) || !Directory.Exists(dir)) return result;
+            string stemLower = stem.ToLowerInvariant();
+            string[] files;
+            try { files = Directory.GetFiles(dir, "*.*", SearchOption.TopDirectoryOnly); }
+            catch { return result; }
+
+            // 同目录其它视频的主体名，用于防止把邻居视频的字幕吸进来
+            var others = new List<string>();
+            for (int i = 0; i < files.Length; i++)
+            {
+                if (!AppConfig.IsVideoExt(files[i])) continue;
+                string os = "";
+                try { os = Path.GetFileNameWithoutExtension(files[i]).ToLowerInvariant(); } catch { }
+                if (os.Length >= 2 && os != stemLower) others.Add(os);
+            }
+
+            var list = new List<Candidate>();
+            for (int i = 0; i < files.Length; i++)
+            {
+                string f = files[i];
+                if (!IsBurnSubtitleExt(Path.GetExtension(f))) continue;
+                string name = "";
+                try { name = Path.GetFileNameWithoutExtension(f); } catch { }
+                if (string.IsNullOrEmpty(name)) continue;
+                string nameLower = name.ToLowerInvariant();
+                int at = nameLower.IndexOf(stemLower, StringComparison.Ordinal);
+                if (at < 0) continue;
+                string extra = nameLower.Remove(at, stemLower.Length);
+                if (extra.Length > MaxExtraChars) continue;
+                bool clash = false;
+                for (int k = 0; k < others.Count; k++)
+                    if (extra.IndexOf(others[k], StringComparison.Ordinal) >= 0) { clash = true; break; }
+                if (clash) continue;
+                // VobSub 位图 .sub 不能烧录，也不适合单文件软封装
+                if (string.Equals(Path.GetExtension(f), ".sub", StringComparison.OrdinalIgnoreCase)
+                    && !IsTextSubtitleFile(f)) continue;
+                var c = new Candidate();
+                c.Path = f;
+                c.Extra = extra.Length;
+                list.Add(c);
+            }
+            list.Sort(delegate(Candidate a, Candidate b)
+            {
+                if (a.Extra != b.Extra) return a.Extra.CompareTo(b.Extra);
+                return string.Compare(a.Path, b.Path, StringComparison.OrdinalIgnoreCase);
+            });
+            for (int i = 0; i < list.Count; i++) result.Add(list[i].Path);
+            return result;
+        }
+
+        /// <summary>
+        /// 自动挂载同目录字幕：唯一候选 → 外部烧录；多候选或 copy 模式 → 全部加入 MKV 软字幕
+        /// （NormalizeTask 会因软字幕自动切 MKV 并锁定）。返回挂载的候选数。
+        /// </summary>
+        public static int AutoAttachSubtitles(EncodeTask t)
+        {
+            if (t == null || t.Settings == null) return 0;
+            List<string> cand = FindSubtitleCandidates(t.SourcePath);
+            if (cand.Count == 0) return 0;
+            bool copy = t.Settings.VideoCodec == VideoCodecKind.Copy;
+            if (cand.Count == 1 && !copy)
+            {
+                t.Settings.DefaultSubtitleMode = SubtitleMode.Burn;
+                t.BurnSourceKind = SubKind.External;
+                t.BurnExternalPath = cand[0];
+            }
+            else
+            {
+                t.Settings.DefaultSubtitleMode = SubtitleMode.Soft;
+                for (int i = 0; i < cand.Count; i++)
+                {
+                    var sp = new SubtitleTrackPlan();
+                    sp.IsExternal = true;
+                    sp.ExternalPath = cand[i];
+                    sp.SourceCodec = SubtitleCodecFromExt(Path.GetExtension(cand[i]));
+                    sp.DisplayName = "外部：" + Path.GetFileName(cand[i]);
+                    sp.Keep = true;
+                    sp.OffsetSeconds = 0;
+                    t.SoftSubtitles.Add(sp);
+                }
+            }
+            EncodePlanner.NormalizeTask(t);
+            return cand.Count;
+        }
+    }
+
 }

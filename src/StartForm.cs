@@ -43,6 +43,8 @@ namespace FixVideoTimeLine
         private volatile bool _ffStop;
         private bool _ffBusy;
         private bool _ffReady;
+        private GpuCapability _capability;
+        private bool _capBusy;
         private bool _closeAfterCancel;
 
         public StartForm()
@@ -107,7 +109,7 @@ namespace FixVideoTimeLine
                 Desc = "对视频重新编码：H.264 / H.265 软硬件编码、分辨率 / 帧率 / 目标码率、\r\n" +
                        "AAC / MP3 多音轨（各轨可提前/延后，可添加外部音轨）、\r\n" +
                        "ASS 直接烧录与 SRT 样式烧录（字体/颜色/阴影/位置/延迟）、MKV 软字幕封装。\r\n\r\n" +
-                       "支持队列、右键编辑/上移/下移/删除、多进程并发（2-5），配置组保存与切换。",
+                       "支持队列、右键编辑/上移/下移/删除、并发数 1-5（1 为单线程），配置组保存与切换。",
                 CreateForm = delegate { return new EncodeForm(); }
             });
 
@@ -173,7 +175,9 @@ namespace FixVideoTimeLine
             _lblDesc.AutoSize = false;      // 固定大小 + 自动换行，防止文字冲出窗口
             _lblDesc.Font = _descFont;
             _lblDesc.Location = new Point(18, 68);
-            _lblDesc.Size = new Size(404, 250);
+            // 底边 302，与下方「启动」按钮（顶边 312）留出间距，避免说明文字遮挡按钮上边框
+            _lblDesc.Size = new Size(404, 234);
+            _lblDesc.BackColor = Color.Transparent;
             _lblDesc.ForeColor = Color.FromArgb(0x44, 0x44, 0x41);
             gbDesc.Controls.Add(_lblDesc);
 
@@ -185,6 +189,7 @@ namespace FixVideoTimeLine
             _btnStart.Click += delegate { OnStartFeature(); };
             _btnStart.Enabled = false;
             gbDesc.Controls.Add(_btnStart);
+            _btnStart.BringToFront();
             AcceptButton = _btnStart;
 
             SelectFeature(0);
@@ -300,6 +305,37 @@ namespace FixVideoTimeLine
             _btnStart.Enabled = true;
             _lblFfStatus.ForeColor = Color.FromArgb(0x1F, 0x6F, 0x3F);
             _lblFfStatus.Text = "FFmpeg 已就绪";
+            StartCapabilityProbe();
+        }
+
+        /// <summary>FFmpeg 就绪后即在启动页后台检测硬件编解码/缩放能力（磁盘缓存，仅首次耗时）。</summary>
+        private void StartCapabilityProbe()
+        {
+            if (_capBusy || _capability != null) return;
+            _capBusy = true;
+            _lblFfStatus.Text = "FFmpeg 已就绪\r\n正在检测硬件能力…";
+            string ff = FfmpegManager.Find();
+            var th = new Thread(delegate()
+            {
+                GpuCapability cap = null;
+                try { cap = GpuCapabilityProbe.Get(ff); } catch { }
+                Post(delegate
+                {
+                    _capBusy = false;
+                    _capability = cap;
+                    if (IsDisposed || Disposing) return;
+                    _lblFfStatus.Text = cap != null ? "FFmpeg 已就绪\r\n" + CapabilityShort(cap) : "FFmpeg 已就绪";
+                });
+            });
+            th.IsBackground = true;
+            th.Start();
+        }
+
+        private static string CapabilityShort(GpuCapability cap)
+        {
+            return "解码 " + (cap.Decoders.Count > 0 ? string.Join("/", cap.Decoders.ToArray()) : "无")
+                + " · GPU缩放 " + (cap.GpuScalers.Count > 0 ? string.Join("/", cap.GpuScalers.ToArray()) : "无")
+                + " · 编码 " + (cap.Encoders.Count > 0 ? string.Join("/", cap.Encoders.ToArray()) : "无");
         }
 
         /// <summary>选中功能：右侧标题/说明随之切换。</summary>
