@@ -48,7 +48,6 @@ namespace FixVideoTimeLine
 
         private volatile bool _running;
         private volatile bool _stopRequested;
-        private bool _closeWhenStopped;
         private volatile bool _formClosing;
         private volatile bool _ownsLog;
         private int _concurrency = 2;
@@ -1674,11 +1673,6 @@ namespace FixVideoTimeLine
                 MessageBox.Show(this, "执行过程发生内部错误：" + fatal.Message, AppConfig.TrimFeatureName,
                     MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
-            if (_closeWhenStopped)
-            {
-                _closeWhenStopped = false;
-                Close();
-            }
         }
 
         // ======================= 日志/关闭 =======================
@@ -1711,17 +1705,8 @@ namespace FixVideoTimeLine
         {
             if (_running)
             {
-                if (MessageBox.Show(this, "截取正在执行中，确定停止并关闭窗口吗？", AppConfig.TrimFeatureName,
-                    MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
-                {
-                    e.Cancel = true;
-                    return;
-                }
-                _stopRequested = true;
-                _closeWhenStopped = true;
-                _formClosing = true;
-                if (_btnStop != null) _btnStop.Enabled = false;
-                AppendLogLine(Color.FromArgb(0xB0, 0x50, 0x00), "正在停止并关闭：等待当前任务收尾完成…");
+                MessageBox.Show(this, "截取任务正在运行中，请先点击「停止」停止任务，待停止完成后再关闭窗口。", AppConfig.TrimFeatureName,
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
                 e.Cancel = true;
                 return;
             }

@@ -34,7 +34,6 @@ namespace FixVideoTimeLine
         private volatile bool _stopRequested;
         private volatile System.Diagnostics.Process _currentProcess;
         private volatile bool _running;
-        private bool _closeWhenStopped;
 
         // ---- 日志配色（GUI 面向最终用户；LOG 文件保留全量明细） ----
         private static readonly Color CInfo = Color.FromArgb(0x2C, 0x2C, 0x2A);      // 普通信息
@@ -696,11 +695,6 @@ namespace FixVideoTimeLine
                     UpdateFfmpegLabelSafe();
                     _running = false;
                     SetBusy(false);
-                    if (_closeWhenStopped)
-                    {
-                        _closeWhenStopped = false;
-                        Ui(delegate { if (!IsDisposed && !Disposing) Close(); });
-                    }
                 }
             });
             worker.IsBackground = true;
@@ -852,11 +846,6 @@ namespace FixVideoTimeLine
             _running = false;
             _currentProcess = null;
             SetBusy(false);
-            if (_closeWhenStopped)
-            {
-                _closeWhenStopped = false;
-                Ui(delegate { if (!IsDisposed && !Disposing) Close(); });
-            }
         }
 
         /// <summary>构造预览并在 UI 线程弹确认；返回是否继续。
@@ -1229,11 +1218,6 @@ namespace FixVideoTimeLine
                 _running = false;
                 _currentProcess = null;
                 SetBusy(false);
-                if (_closeWhenStopped)
-                {
-                    _closeWhenStopped = false;
-                    Ui(delegate { if (!IsDisposed && !Disposing) Close(); });
-                }
             }
         }
 
@@ -1396,12 +1380,8 @@ namespace FixVideoTimeLine
         {
             if (_running)
             {
-                DialogResult r = MessageBox.Show("正在修复中，确定要停止并退出吗？", AppConfig.AppName,
-                    MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-                if (r != DialogResult.Yes) { e.Cancel = true; return; }
-                _stopRequested = true;
-                _closeWhenStopped = true;
-                AppendStopped("正在停止并关闭…");
+                MessageBox.Show("修复任务正在运行中，请先点击「停止」停止任务，待停止完成后再关闭窗口。", AppConfig.AppName,
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
                 e.Cancel = true;
                 return;
             }

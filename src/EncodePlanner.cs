@@ -2600,7 +2600,134 @@ namespace FixVideoTimeLine
             a.Add(ex.Output);
             return a;
         }
-    }
+            /// <summary>
+        /// 批量统一：把「预览文件」（模板任务）上设置的音轨与字幕规则套用到同一批的其它任务。
+        /// - 音轨：按轨位套用（第 i 轨 → 第 i 轨：保留/编码/码率/采样率/偏移）；目标文件音轨多于模板时，
+        ///   多出的轨按默认保留（copy，不丢音轨）；模板里的外部音轨不套用。
+        /// - 字幕：处理方式（不处理/烧录/软字幕）、烧录偏移、样式统一；外部字幕按各文件同目录自动匹配，
+        ///   模板手动指定的外部字幕文件只用于模板本身。
+        /// - 字幕模式与候选数冲突时严格按所选模式：烧录→取第 1 个候选；软字幕→全部候选；不处理→不挂字幕。
+        /// </summary>
+        public static void ApplyBatchTemplate(EncodeTask template, EncodeTask target)
+        {
+            if (template == null || target == null || target.Settings == null || template.Settings == null) return;
+            if (string.Equals(template.SourcePath ?? "", target.SourcePath ?? "", StringComparison.OrdinalIgnoreCase)) return;
+            EncodeSettings ts = template.Settings;
+            EncodeSettings ds = target.Settings;
+            ds.DefaultAudioCodec = ts.DefaultAudioCodec;
+            ds.DefaultAudioBitrateKbps = ts.DefaultAudioBitrateKbps;
+            ds.DefaultSubtitleMode = ts.DefaultSubtitleMode;
+            ds.SubtitleStyle = ts.SubtitleStyle != null ? ts.SubtitleStyle.Clone() : new SubtitleStyle();
+            // 音轨：按轨位套用
+            if (target.AudioTracks != null)
+            {
+                int ti = 0;
+                for (int i = 0; i < target.AudioTracks.Count; i++)
+                {
+                    AudioTrackPlan d = target.AudioTracks[i];
+                    if (d.IsExternal) continue;
+                    AudioTrackPlan src = null;
+                    if (template.AudioTracks != null)
+                    {
+                        while (ti < template.AudioTracks.Count)
+                        {
+                            AudioTrackPlan candTrack = template.AudioTracks[ti++];
+                            if (!candTrack.IsExternal) { src = candTrack; break; }
+                        }
+                    }
+                    if (src != null)
+                    {
+                        d.Keep = src.Keep;
+                        d.Codec = src.Codec;
+                        d.BitrateKbps = src.BitrateKbps;
+                        d.SampleRateHz = src.SampleRateHz;
+                        d.OffsetSeconds = src.OffsetSeconds;
+                    }
+                    else
+                    {
+                        d.Keep = true;
+                        d.Codec = AudioCodecKind.Copy;
+                        d.BitrateKbps = ds.DefaultAudioBitrateKbps;
+                        d.SampleRateHz = 0;
+                        d.OffsetSeconds = 0;
+                    }
+                }
+            }
+            // 字幕：按所选模式 + 各文件同目录候选
+            List<string> cand = SubtitleMatcher.FindSubtitleCandidates(target.SourcePath);
+            if (ts.DefaultSubtitleMode == SubtitleMode.Burn)
+            {
+                target.BurnSourceKind = SubKind.External;
+                target.BurnExternalPath = cand.Count > 0 ? cand[0] : "";
+                target.BurnEmbeddedIndex = -1;
+                target.BurnOffsetSeconds = template.BurnOffsetSeconds;
+                // 烧录模式：清掉模板带来的外部软字幕（保留内嵌软字幕轨原状）
+                if (target.SoftSubtitles != null)
+                    for (int i = target.SoftSubtitles.Count - 1; i >= 0; i--)
+                        if (target.SoftSubtitles[i].IsExternal) target.SoftSubtitles.RemoveAt(i);
+            }
+            else if (ts.DefaultSubtitleMode == SubtitleMode.Soft)
+            {
+                target.BurnExternalPath = "";
+                if (target.SoftSubtitles != null)
+                {
+                    for (int i = 0; i < target.SoftSubtitles.Count; i++)
+                    {
+                        SubtitleTrackPlan sp = target.SoftSubtitles[i];
+                        if (sp.IsExternal)
+                        {
+                            // 外部字幕按各文件匹配；偏移沿用模板的软字幕偏移（若模板无外部软字幕则用 0）
+                            sp.Keep = true;
+                            sp.OffsetSeconds = SoftOffsetOf(template, sp.ExternalPath);
+                        }
+                    }
+                }
+                for (int i = 0; i < cand.Count; i++)
+                {
+                    var sp = new SubtitleTrackPlan();
+                    sp.IsExternal = true;
+                    sp.ExternalPath = cand[i];
+                    sp.SourceCodec = SubtitleMatcher.SubtitleCodecFromExt(Path.GetExtension(cand[i]));
+                    sp.DisplayName = "外部：" + Path.GetFileName(cand[i]);
+                    sp.Keep = true;
+                    sp.OffsetSeconds = SoftOffsetOf(template, cand[i]);
+                    target.SoftSubtitles.Add(sp);
+                }
+            }
+            else
+            {
+                target.BurnExternalPath = "";
+                target.BurnEmbeddedIndex = -1;
+                target.BurnOffsetSeconds = template.BurnOffsetSeconds;
+                if (target.SoftSubtitles != null)
+                    for (int i = 0; i < target.SoftSubtitles.Count; i++)
+                        target.SoftSubtitles[i].Keep = false;
+            }
+            EncodePlanner.NormalizeTask(target);
+        }
+
+        /// <summary>模板里软字幕的偏移：优先取同名外部字幕的偏移，其次取模板第 1 条外部软字幕偏移，否则 0。</summary>
+        private static double SoftOffsetOf(EncodeTask template, string path)
+        {
+            if (template == null || template.SoftSubtitles == null) return 0;
+            string name = "";
+            try { name = Path.GetFileName(path ?? ""); } catch { }
+            double first = 0; bool hasFirst = false;
+            for (int i = 0; i < template.SoftSubtitles.Count; i++)
+            {
+                SubtitleTrackPlan sp = template.SoftSubtitles[i];
+                if (sp == null || !sp.IsExternal) continue;
+                if (!hasFirst) { first = sp.OffsetSeconds; hasFirst = true; }
+                string tn = "";
+                try { tn = Path.GetFileName(sp.ExternalPath ?? ""); } catch { }
+                if (name.Length > 0 && string.Equals(tn, name, StringComparison.OrdinalIgnoreCase))
+                    return sp.OffsetSeconds;
+            }
+            return hasFirst ? first : 0;
+        }
+
+
+}
 
     // ======================= 队列 XML（手工保存/读取） =======================
 

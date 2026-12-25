@@ -57,7 +57,6 @@ namespace FixVideoTimeLine
         private readonly List<QueuedItem> _queue = new List<QueuedItem>();
         private volatile bool _running;
         private bool _preparing;
-        private bool _closeWhenStopped;
         private volatile bool _ownsLog;
         private bool _stoppingUi;
         private volatile bool _busyIo;
@@ -497,7 +496,7 @@ namespace FixVideoTimeLine
             _cmbPreset.Size = new Size(220, 28);
             _cmbPreset.SelectedIndexChanged += delegate { OnVideoControlChanged(); };
             p.Controls.Add(_cmbPreset);
-            MakeLabel("越靠后越慢、压缩率与画质越高", 338, 292, 420, 26, p);
+            MakeLabel("越靠后，压缩所需时间越多，但画质越好", 338, 292, 420, 26, p);
 
             // GPU 链路设置：只列出本机实测可用的解码方式
             MakeLabel("硬件解码：", 16, 326, 84, 26, p);
@@ -2860,6 +2859,7 @@ namespace FixVideoTimeLine
             {
                 var newItems = new List<QueuedItem>();
                 int autoSubCount = 0;
+                int unifiedCount = 0;
                 for (int i = 0; i < paths.Count; i++)
                 {
                     string file = paths[i];
@@ -2874,7 +2874,13 @@ namespace FixVideoTimeLine
                     {
                         if (info == null || !info.Probed) continue;
                         task = EncodePlanner.CreateTask(file, info, settingsSnapshot.Clone());
-                        autoSubCount += SubtitleMatcher.AutoAttachSubtitles(task);
+                        if (draftSnapshot != null)
+                        {
+                            // 批量：按预览文件上的音轨/字幕设置统一套用（按轨位、字幕按所选模式+各文件同目录候选）
+                            EncodePlanner.ApplyBatchTemplate(draftSnapshot, task);
+                            unifiedCount++;
+                        }
+                        else autoSubCount += SubtitleMatcher.AutoAttachSubtitles(task);
                     }
                     if (task.SourceInfo == null || !task.SourceInfo.Probed) continue;
                     ApplyRuntimeHardware(task);
@@ -2903,6 +2909,9 @@ namespace FixVideoTimeLine
                 if (autoSubCount > 0)
                     AppendLogLine(Color.FromArgb(0x1F, 0x6F, 0x3F),
                         "已自动匹配同目录字幕 " + autoSubCount.ToString(CultureInfo.InvariantCulture) + " 个");
+                if (unifiedCount > 0)
+                    AppendLogLine(Color.FromArgb(0x1F, 0x6F, 0x3F),
+                        "已按预览设置统一音轨/字幕：" + unifiedCount.ToString(CultureInfo.InvariantCulture) + " 个视频");
                 if (dupSkipped > 0)
                     AppendLogLine(Color.FromArgb(0x66, 0x66, 0x66),
                         "已跳过重复源文件：" + dupSkipped.ToString(CultureInfo.InvariantCulture) + " 个");
@@ -2947,7 +2956,9 @@ namespace FixVideoTimeLine
                 }
                 _lblAudioHint.Text = _editing
                     ? "正在编辑队列任务 #" + (_editIndex + 1).ToString(CultureInfo.InvariantCulture) + " 的音轨；修改只影响该任务。"
-                    : "当前预览文件的音轨；入队时按此快照。可勾选保留或逐轨改编码/码率/采样率/提前延后。";
+                    : (_pendingFiles.Count > 1
+                        ? "预览文件的音轨；入队时按此快照统一套用到本批所有文件（按轨位，多出的音轨默认保留）。可勾选保留或逐轨改编码/码率/采样率/提前延后。"
+                        : "当前预览文件的音轨；入队时按此快照。可勾选保留或逐轨改编码/码率/采样率/提前延后。");
                 for (int i = 0; i < t.AudioTracks.Count; i++)
                 {
                     AudioTrackPlan a = t.AudioTracks[i];
@@ -4685,7 +4696,7 @@ namespace FixVideoTimeLine
                             if (_preparing && !_stoppingUi && !IsDisposed && !Disposing)
                                 _lblBanner.Text = "正在下载 FFmpeg：" + (m ?? "");
                         });
-                    }, delegate { return _stopRequested || _formClosing || _closeWhenStopped; });
+                    }, delegate { return _stopRequested || _formClosing; });
                 }
                 catch (OperationCanceledException) { canceled = true; }
                 catch (Exception ex) { err = ex; }
@@ -4707,11 +4718,6 @@ namespace FixVideoTimeLine
                 _stoppingUi = false;
                 UpdateBanner();
                 AppendLogLine(Color.FromArgb(0xB0, 0x50, 0x00), "已取消 FFmpeg 下载。");
-                if (_closeWhenStopped)
-                {
-                    _closeWhenStopped = false;
-                    Close();
-                }
                 return;
             }
             _stoppingUi = false;
@@ -4724,11 +4730,6 @@ namespace FixVideoTimeLine
                 AppendLogLine(Color.FromArgb(0xC0, 0x30, 0x30), "FFmpeg 下载失败：" + em);
                 MessageBox.Show(this, "FFmpeg 下载失败，无法开始编码：\r\n" + em,
                     AppConfig.EncodeFeatureName, MessageBoxButtons.OK, MessageBoxIcon.Error);
-                if (_closeWhenStopped)
-                {
-                    _closeWhenStopped = false;
-                    Close();
-                }
                 return;
             }
             _ffmpeg = ff;
@@ -5273,11 +5274,6 @@ namespace FixVideoTimeLine
             }
             RefreshQueueList();
             try { OutputPlanner.CleanupTempRoot(); } catch { }
-            if (_closeWhenStopped)
-            {
-                _closeWhenStopped = false;
-                Close();
-            }
         }
 
         // ======================= 展示区/日志 =======================
@@ -5312,21 +5308,12 @@ namespace FixVideoTimeLine
         {
             if (_running || _preparing)
             {
-                string ask = _preparing ? "正在下载 FFmpeg，确定取消并关闭窗口吗？" : "队列正在执行中，确定停止并关闭窗口吗？";
-                if (MessageBox.Show(this, ask, AppConfig.EncodeFeatureName,
-                    MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
-                {
-                    e.Cancel = true;
-                    return;
-                }
-                _stopRequested = true;
-                _stoppingUi = true;
-                _closeWhenStopped = true;
-                _formClosing = true;
-                if (_btnStop != null) _btnStop.Enabled = false;
-                UpdateBanner();
-                AppendLogLine(Color.FromArgb(0xB0, 0x50, 0x00), "正在停止并关闭：等待当前任务收尾完成…");
-                e.Cancel = true;   // 等后台收尾（终止子进程/关日志/关窗）完成后再真正关闭
+                string msg = _preparing
+                    ? "FFmpeg 正在准备中，请等待准备完成或先点击「停止编码」停止任务，再关闭窗口。"
+                    : "队列任务正在运行中，请先点击「停止编码」停止任务，待停止完成后再关闭窗口。";
+                MessageBox.Show(this, msg, AppConfig.EncodeFeatureName,
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                e.Cancel = true;
                 return;
             }
             if (_editing)
