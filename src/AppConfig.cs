@@ -22,7 +22,7 @@ namespace FixVideoTimeLine
     internal static class AppConfig
     {
         public const string AppName = "视频处理小工具";
-        public const string AppVer = "2.3";
+        public const string AppVer = "2.14";
 
         /// <summary>二级功能窗口的标题名（视频时间轴修复）。</summary>
         public const string FixFeatureName = "视频时间轴修复";
@@ -30,8 +30,14 @@ namespace FixVideoTimeLine
         /// <summary>二级功能窗口的标题名（视频重编码）。</summary>
         public const string EncodeFeatureName = "视频重编码";
 
+        /// <summary>二级功能窗口的标题名（视频截取）。</summary>
+        public const string TrimFeatureName = "视频截取";
+
         /// <summary>编码默认输出子目录名：&lt;源目录&gt;\encoded\&lt;原文件名&gt;.&lt;容器扩展名&gt;</summary>
         public const string EncodeOutSubDir = "encoded";
+
+        /// <summary>截取无损复制默认输出子目录名：&lt;源目录&gt;\trimmed\&lt;原名&gt;_&lt;开始&gt;-&lt;结束&gt;&lt;源扩展名&gt;</summary>
+        public const string TrimOutSubDir = "trimmed";
 
         /// <summary>编码配置组文件名（位于运行目录）。</summary>
         public const string EncodeConfigFile = "encode_config.xml";
@@ -68,7 +74,7 @@ namespace FixVideoTimeLine
         public static readonly string[] SubtitleBurnExt = new string[]
         {
             ".ass", ".ssa", ".srt", ".vtt", ".smi", ".sami", ".mpl2",
-            ".jss", ".pjs", ".stl", ".sub"
+            ".jss", ".pjs", ".stl", ".sub", ".mks"
         };
 
         /// <summary>字幕文件对话框过滤器（自动匹配与手动选择共用同一批格式）。</summary>

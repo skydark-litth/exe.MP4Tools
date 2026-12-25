@@ -901,7 +901,10 @@ namespace FixVideoTimeLine
                     catch { }
                 }
                 var lines = new List<string>();
-                int exit = RunFfmpeg(ffmpeg, cmd.Args, task.SourceInfo != null ? task.SourceInfo.DurationSeconds : 0,
+                double totalSeconds = task.HasTrim
+                    ? task.TrimDurationSeconds
+                    : (task.SourceInfo != null ? task.SourceInfo.DurationSeconds : 0);
+                int exit = RunFfmpeg(ffmpeg, cmd.Args, totalSeconds,
                     onFfLine, onProgress, shouldStop, registerProcess, lines);
                 result.Lines.AddRange(lines);
                 CleanupExtracts(cmd);
@@ -966,6 +969,63 @@ namespace FixVideoTimeLine
             }
             result.Seconds = swTotal.Elapsed.TotalSeconds;
             if (result.ExitCode == 0) result.ExitCode = -1;
+            return result;
+        }
+
+        /// <summary>
+        /// 无损复制截取（-ss 输入定位 + -c copy + -t）。成功返回退出码 0 与输出路径；
+        /// 停止返回 StoppedExitCode；失败清理半成品并返回 ffmpeg 退出码。
+        /// </summary>
+        public static EncodeResult CopyTrim(string ffmpeg, string source, string target,
+            double start, double end,
+            Action<string> onFfLine, Action<int> onProgress,
+            Func<bool> shouldStop, Action<Process> registerProcess)
+        {
+            var result = new EncodeResult();
+            result.OutputPath = target;
+            result.WritePath = target;
+            if (string.IsNullOrEmpty(ffmpeg) || !File.Exists(ffmpeg)) { result.Error = "FFmpeg 不可用"; return result; }
+            if (string.IsNullOrEmpty(source) || !File.Exists(source)) { result.Error = "源文件不存在"; return result; }
+            if (string.IsNullOrEmpty(target)) { result.Error = "输出路径为空"; return result; }
+            var sw = Stopwatch.StartNew();
+            List<string> args = TrimPlanner.BuildCopyArgs(source, target, start, end);
+            EnsureDir(target);
+            bool existedBefore = false;
+            long lenBefore = 0;
+            DateTime writeBeforeUtc = DateTime.MinValue;
+            try
+            {
+                if (File.Exists(target))
+                {
+                    existedBefore = true;
+                    var fi = new FileInfo(target);
+                    lenBefore = fi.Length;
+                    writeBeforeUtc = fi.LastWriteTimeUtc;
+                }
+            }
+            catch { }
+            var lines = new List<string>();
+            int exit = RunFfmpeg(ffmpeg, args, TrimPlanner.DurationFromStartEnd(start, end),
+                onFfLine, onProgress, shouldStop, registerProcess, lines);
+            sw.Stop();
+            result.Lines.AddRange(lines);
+            result.Seconds = sw.Elapsed.TotalSeconds;
+            bool success = exit == 0 && File.Exists(target);
+            if (success) { result.ExitCode = 0; return result; }
+            try
+            {
+                OutputPlanner.DiscardFailedOutput(target, target, OutputMode.SubDirectory,
+                    existedBefore, lenBefore, writeBeforeUtc);
+            }
+            catch { }
+            if (exit == StoppedExitCode)
+            {
+                result.ExitCode = StoppedExitCode;
+                result.Error = "用户停止";
+                return result;
+            }
+            result.ExitCode = exit;
+            result.Error = "ffmpeg 退出码 " + exit.ToString(CultureInfo.InvariantCulture);
             return result;
         }
 

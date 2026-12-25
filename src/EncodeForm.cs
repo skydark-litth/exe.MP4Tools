@@ -80,6 +80,10 @@ namespace FixVideoTimeLine
 
         // ---------------- 控件：主结构 ----------------
         private TabControl _tabs;
+        private TabPage _tpFile, _tpVideo;
+        private bool _trimFileLocked;
+        private readonly List<int> _trimEditIndices = new List<int>();   // 精确交接的截取任务在队列中的下标
+        private bool _trimAutoEdit;   // 当前编辑态是否由精确交接自动进入（点开始编码时自动保存）
         private ListView _lvQueue;
         private ComboBox _cmbConcurrency;
         private ComboBox _cmbDecode, _cmbScaleMode, _cmbBitDepth;
@@ -96,6 +100,7 @@ namespace FixVideoTimeLine
         private TextBox _txtSource, _txtTarget, _txtMediaInfo;
         private Button _btnPickFiles, _btnPickFolder, _btnAddQueue, _btnResetTarget;
         private CheckBox _chkSubDir, _chkOverwrite, _chkSkipExists;
+        private static string _lastPickedFolder;   // 仅本次运行内记忆（静态）：下次打开定位到其上级文件夹，不写盘、重启后为 null
         private Label _lblFileNote, _lblPendingInfo;
 
         // 视频页
@@ -134,8 +139,15 @@ namespace FixVideoTimeLine
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
 
-        public EncodeForm()
+        private readonly List<TrimRequest> _pendingTrimRequests;
+
+        public EncodeForm() : this(null) { }
+
+        /// <summary>由「视频截取」窗口精确重编码交接调用：窗口载入后把区间作为未开始任务加入队列（不自动开始）。</summary>
+        public EncodeForm(List<TrimRequest> trimRequests)
         {
+            _pendingTrimRequests = trimRequests;
+            Icon = AppIcon.Load();
             _configPath = Path.Combine(AppConfig.Root, AppConfig.EncodeConfigFile);
             _queuePath = Path.Combine(AppConfig.Root, AppConfig.QueueFile);
             _store = EncodeConfigStore.Load(_configPath);
@@ -202,6 +214,8 @@ namespace FixVideoTimeLine
 
             TabPage tpFile = new TabPage("文件");
             TabPage tpVideo = new TabPage("视频");
+            _tpFile = tpFile;
+            _tpVideo = tpVideo;
             TabPage tpAudio = new TabPage("音频");
             TabPage tpSub = new TabPage("字幕");
             TabPage tpConfig = new TabPage("配置");
@@ -210,6 +224,10 @@ namespace FixVideoTimeLine
             _tabs.TabPages.Add(tpAudio);
             _tabs.TabPages.Add(tpSub);
             _tabs.TabPages.Add(tpConfig);
+            _tabs.Selecting += delegate(object s, TabControlCancelEventArgs e)
+            {
+                if (e.TabPage == _tpFile && _tpFile != null && !_tpFile.Enabled) e.Cancel = true;
+            };
 
             BuildFileTab(tpFile);
             BuildVideoTab(tpVideo);
@@ -225,6 +243,8 @@ namespace FixVideoTimeLine
             BuildQueuePanel();
             BuildActionBar();
             BuildWorkPanel();
+            // 整个窗体（任意位置，含子控件）都接受文件/文件夹拖入（须在全部控件建好后挂接）
+            EnableWholeWindowDrop();
             LayoutTableHeaders();
             // 跨不同 DPI 显示器移动/缩放后重算表头高度与列宽
             DpiChanged += delegate
@@ -281,6 +301,15 @@ namespace FixVideoTimeLine
             return b;
         }
 
+        /// <summary>锁定/解锁「文件」页（页签 + 页内全部控件）；交接后的截取任务不允许在文件页改路径/覆盖。</summary>
+        private void SetFileTabEnabled(bool enabled)
+        {
+            _trimFileLocked = !enabled;
+            if (_tpFile == null) return;
+            _tpFile.Enabled = enabled;
+            for (int i = 0; i < _tpFile.Controls.Count; i++) _tpFile.Controls[i].Enabled = enabled;
+        }
+
         private void BuildFileTab(TabPage p)
         {
             MakeLabel("源文件：", 16, 18, 76, 26, p);
@@ -305,6 +334,7 @@ namespace FixVideoTimeLine
             _chkSubDir.Text = "选择文件夹时含子目录";
             _chkSubDir.Location = new Point(94, 176);
             _chkSubDir.Size = new Size(210, 24);
+            _chkSubDir.Checked = true;   // 默认勾选
             p.Controls.Add(_chkSubDir);
             _chkOverwrite = new CheckBox();
             _chkOverwrite.Text = "覆盖原文件";
@@ -1231,6 +1261,42 @@ namespace FixVideoTimeLine
             _lvQueue.Columns[3].Width = w3;
         }
 
+        // ======================= 整窗拖放 =======================
+
+        /// <summary>让整个窗体任意位置（含所有子控件）都接受文件/文件夹拖入，统一走 OnQueueDrop。</summary>
+        private void EnableWholeWindowDrop()
+        {
+            AllowDrop = true;
+            DragEnter += OnWholeWindowDragEnter;
+            DragDrop += OnWholeWindowDragDrop;
+            HookDropRecursive(this);
+        }
+
+        private void HookDropRecursive(Control root)
+        {
+            for (int i = 0; i < root.Controls.Count; i++)
+            {
+                Control c = root.Controls[i];
+                // 子控件自己已处理拖放（队列列表）时不再重复挂，避免同一次拖放触发两次导入
+                if (c == _lvQueue) continue;
+                c.AllowDrop = true;
+                c.DragEnter += OnWholeWindowDragEnter;
+                c.DragDrop += OnWholeWindowDragDrop;
+                HookDropRecursive(c);
+            }
+        }
+
+        private void OnWholeWindowDragEnter(object s, DragEventArgs e)
+        {
+            if (e.Data != null && e.Data.GetDataPresent(DataFormats.FileDrop))
+                e.Effect = DragDropEffects.Copy;
+        }
+
+        private void OnWholeWindowDragDrop(object s, DragEventArgs e)
+        {
+            OnQueueDrop(e);
+        }
+
         // ======================= 初始化与配置 =======================
 
         private void OnFormLoad()
@@ -1249,6 +1315,173 @@ namespace FixVideoTimeLine
                 : "FFmpeg：" + _ffmpeg;
             AppendLogLine(Color.FromArgb(0x55, 0x55, 0x55), ffNote);
             if (!string.IsNullOrEmpty(_ffmpeg)) StartHardwareProbeAsync();
+            if (_pendingTrimRequests != null && _pendingTrimRequests.Count > 0)
+            {
+                // 精确交接：初始定位到「视频」页，锁定「文件」页不响应用户操作（参数由视频/音频/字幕页调整）
+                SetFileTabEnabled(false);
+                if (_tabs != null) _tabs.SelectedIndex = 1;
+                AcceptTrimRequests(_pendingTrimRequests);
+            }
+        }
+
+        /// <summary>
+        /// 接收「视频截取」精确重编码交接的区间：按当前配置为每个区间创建任务（带截取参数与独立目标路径），
+        /// 作为未开始任务加入队列，不自动开始。
+        /// </summary>
+        private void AcceptTrimRequests(List<TrimRequest> requests)
+        {
+            if (requests == null || requests.Count == 0) return;
+            var reqs = new List<TrimRequest>();
+            for (int i = 0; i < requests.Count; i++)
+            {
+                if (requests[i] != null && !string.IsNullOrEmpty(requests[i].SourcePath)) reqs.Add(requests[i]);
+            }
+            if (reqs.Count == 0) return;
+            string ff = EnsureFfmpegForProbe();
+            if (string.IsNullOrEmpty(ff) || !File.Exists(ff))
+            {
+                SetFileTabEnabled(true);
+                AppendLogLine(Color.FromArgb(0xC0, 0x30, 0x30), "FFmpeg 未就绪，无法接收截取区间。");
+                MessageBox.Show(this, "FFmpeg 尚未就绪，无法接收截取区间。", AppConfig.EncodeFeatureName);
+                return;
+            }
+            EncodeSettings settingsSnapshot = _settings.Clone();
+            _busyIo = true;
+            UpdateQueueButtons();
+            _ioStop = false;
+            int seq = ++_ioSeq;
+            _lblPendingInfo.ForeColor = Color.FromArgb(0x1F, 0x4E, 0x79);
+            _lblPendingInfo.Text = "正在读取截取源文件媒体信息…";
+
+            var th = new Thread(delegate()
+            {
+                var infos = new List<MediaInfo>();
+                Exception err = null;
+                try
+                {
+                    // 同一源文件只探测一次
+                    string lastPath = null;
+                    MediaInfo lastInfo = null;
+                    for (int i = 0; i < reqs.Count; i++)
+                    {
+                        if (_ioStop || seq != _ioSeq || _formClosing) break;
+                        string sp = reqs[i].SourcePath;
+                        MediaInfo info;
+                        if (lastInfo != null && string.Equals(sp, lastPath, StringComparison.OrdinalIgnoreCase))
+                            info = lastInfo;
+                        else
+                        {
+                            try { info = MediaProbe.Probe(ff, sp); }
+                            catch { info = null; }
+                            lastPath = sp;
+                            lastInfo = info;
+                        }
+                        infos.Add(info);
+                    }
+                }
+                catch (Exception ex) { err = ex; }
+                Ui(delegate { OnTrimRequestsProbed(seq, reqs, infos, settingsSnapshot, err); });
+            });
+            th.IsBackground = true;
+            th.Start();
+        }
+
+        private void OnTrimRequestsProbed(int seq, List<TrimRequest> reqs, List<MediaInfo> infos,
+            EncodeSettings settingsSnapshot, Exception err)
+        {
+            if (seq != _ioSeq) return;
+            _appending = true;
+            try
+            {
+                _busyIo = false;
+                UpdateQueueButtons();
+                if (_formClosing || IsDisposed || Disposing) return;
+                if (err != null)
+                {
+                    AppendLogLine(Color.FromArgb(0xC0, 0x30, 0x30), "接收截取区间失败：" + err.Message);
+                    return;
+                }
+                var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < _queue.Count; i++)
+                {
+                    string k = EncodePlanner.QueueKey(_queue[i].Task);
+                    if (k.Length > 0) keys.Add(k);
+                }
+                var newItems = new List<QueuedItem>();
+                int failedProbe = 0, dupSkipped = 0;
+                for (int i = 0; i < reqs.Count; i++)
+                {
+                    TrimRequest r = reqs[i];
+                    MediaInfo info = i < infos.Count ? infos[i] : null;
+                    if (info == null || !info.Probed) { failedProbe++; continue; }
+                    EncodeTask task = EncodePlanner.CreateTask(r.SourcePath, info, settingsSnapshot.Clone());
+                    double dur = TrimPlanner.DurationFromStartEnd(r.StartSeconds, r.EndSeconds);
+                    task.TrimStartSeconds = r.StartSeconds;
+                    task.TrimDurationSeconds = dur;
+                    // 每个区间独立目标路径：<源目录>\encoded\<原名>_<开始>-<结束>.<容器扩展名>
+                    task.TargetPathManual = true;
+                    task.TargetPath = TrimPlanner.DefaultTargetPath(r.SourcePath, r.StartSeconds, r.EndSeconds,
+                        EncodePlanner.ContainerExtension(task.Settings.Container));
+                    SubtitleMatcher.AutoAttachSubtitles(task);
+                    ApplyRuntimeHardware(task);
+                    EncodePlanner.NormalizeTask(task);
+                    ApplyRuntimeHardware(task);
+                    EncodePlanner.NormalizeTask(task);
+                    if (task.SourceInfo == null || !task.SourceInfo.Probed) { failedProbe++; continue; }
+                    string key = EncodePlanner.QueueKey(task);
+                    if (key.Length == 0 || !keys.Add(key)) { dupSkipped++; continue; }
+                    var qi = new QueuedItem();
+                    qi.Task = task;
+                    qi.State = QueueItemState.NotStarted;
+                    qi.Status = "未开始";
+                    qi.Progress = 0;
+                    newItems.Add(qi);
+                }
+                if (newItems.Count == 0)
+                {
+                    SetFileTabEnabled(true);
+                    AppendLogLine(Color.FromArgb(0xC0, 0x30, 0x30), "没有可加入队列的截取区间（媒体信息探测失败或已在队列中）。");
+                    return;
+                }
+                int startIdx = _queue.Count;
+                _queue.AddRange(newItems);
+                AppendRunItems(newItems, startIdx);
+                RefreshQueueList();
+                UpdateBanner();
+                AppendLogLine(Color.FromArgb(0x1F, 0x6F, 0x3F),
+                    "已接收截取区间 " + newItems.Count.ToString(CultureInfo.InvariantCulture) + " 个（未开始，请设置参数后点「开始编码」）");
+                // 自动进入首个截取任务的编辑态：视频/音频/字幕页直接作用于该任务（文件页已锁定）
+                _trimEditIndices.Clear();
+                for (int ti = 0; ti < newItems.Count; ti++) _trimEditIndices.Add(startIdx + ti);
+                BeginTrimEdit(startIdx);
+                if (dupSkipped > 0)
+                    AppendLogLine(Color.FromArgb(0x66, 0x66, 0x66),
+                        "已跳过重复区间：" + dupSkipped.ToString(CultureInfo.InvariantCulture) + " 个");
+                if (failedProbe > 0)
+                    AppendLogLine(Color.FromArgb(0xB0, 0x50, 0x00),
+                        "无法读取媒体信息而跳过：" + failedProbe.ToString(CultureInfo.InvariantCulture) + " 个");
+            }
+            finally { _appending = false; }
+        }
+
+        /// <summary>精确交接后自动进入队列首个截取任务的编辑态，视频/音频/字幕页直接编辑该任务；文件页保持锁定。</summary>
+        private void BeginTrimEdit(int queueIndex)
+        {
+            if (queueIndex < 0 || queueIndex >= _queue.Count) return;
+            if (_running || _editing) return;
+            QueuedItem q = _queue[queueIndex];
+            if (q == null || q.Task == null) return;
+            _editIndex = queueIndex;
+            _editTask = q.Task.Clone();
+            _editing = true;
+            _trimAutoEdit = true;
+            UpdateBanner();
+            if (_btnSaveEdit != null) _btnSaveEdit.Visible = true;
+            if (_btnCancelEdit != null) _btnCancelEdit.Visible = true;
+            LayoutActionBar();
+            LoadTaskIntoUi(_editTask, true);
+            RefreshQueueList();
+            UpdateBanner();
         }
 
         /// <summary>后台探测硬件编码器（不阻塞界面）；完成前硬件配置不被强制降级为软件。</summary>
@@ -2119,12 +2352,19 @@ namespace FixVideoTimeLine
         {
             if (_editing) { MessageBox.Show(this, "正在编辑队列任务，请先保存或取消编辑。", AppConfig.EncodeFeatureName); return; }
             if (_busyIo) { MessageBox.Show(this, "正在读取媒体信息或扫描文件夹，请稍候。", AppConfig.EncodeFeatureName); return; }
-            using (var dlg = new FolderBrowserDialog())
+            // 起始位置：上次所选文件夹的上级文件夹（仅本次运行内记忆；未选过则用默认根节点）
+            string initial = null;
+            try { initial = InputScanner.ParentFolderForPicker(_lastPickedFolder); } catch { }
+            string picked;
+            try { picked = NativeDialog.PickFolder("选择包含要重编码视频的文件夹", initial, Handle); }
+            catch (Exception ex)
             {
-                dlg.Description = "选择包含要重编码视频的文件夹";
-                if (dlg.ShowDialog(this) != DialogResult.OK) return;
-                StartFolderScan(dlg.SelectedPath, _chkSubDir.Checked);
+                MessageBox.Show(this, "打开文件夹选择框失败：" + ex.Message, AppConfig.EncodeFeatureName);
+                return;
             }
+            if (string.IsNullOrEmpty(picked)) return;
+            _lastPickedFolder = picked;
+            StartFolderScan(picked, _chkSubDir.Checked);
         }
 
         /// <summary>后台扫描文件夹（只跳过当前目录下直接的 encoded 输出子目录；祖先同名目录不误排除）。</summary>
@@ -2494,7 +2734,7 @@ namespace FixVideoTimeLine
             var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < _queue.Count; i++)
             {
-                string k = EncodePlanner.SourceKey(_queue[i].Task != null ? _queue[i].Task.SourcePath : null);
+                string k = EncodePlanner.QueueKey(_queue[i].Task);
                 if (k.Length > 0) keys.Add(k);
             }
             var toAdd = new List<string>();
@@ -2993,11 +3233,30 @@ namespace FixVideoTimeLine
             RefreshSubModePanels();
         }
 
-        private static bool IsAssSubtitlePath(string path)
+        private readonly Dictionary<string, string> _mksCodecCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>.mks 内第 0 条字幕轨编码（带缓存，避免 UI 刷新时重复起 ffprobe）。</summary>
+        private string MksSubtitleCodec(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return "";
+            string c;
+            if (_mksCodecCache.TryGetValue(path, out c)) return c;
+            c = EncodePlanner.ProbeFirstSubtitleCodec(path);
+            _mksCodecCache[path] = c ?? "";
+            return c ?? "";
+        }
+
+        private bool IsAssSubtitlePath(string path)
         {
             string ext = "";
             try { ext = Path.GetExtension(path ?? "").ToLowerInvariant(); } catch { }
-            return ext == ".ass" || ext == ".ssa";
+            if (ext == ".ass" || ext == ".ssa") return true;
+            if (ext == ".mks")
+            {
+                string c = MksSubtitleCodec(path);
+                return c == "ass" || c == "ssa";
+            }
+            return false;
         }
 
         /// <summary>当前烧录对象是否为 ASS/SSA（外部字幕看扩展名；内嵌轨看选中轨编码）。</summary>
@@ -3125,6 +3384,15 @@ namespace FixVideoTimeLine
                 if (dlg.ShowDialog(this) != DialogResult.OK) return;
                 t.BurnSourceKind = SubKind.External;
                 t.BurnExternalPath = dlg.FileName;
+                if (EncodePlanner.IsMksSubtitlePath(dlg.FileName))
+                {
+                    string mc = MksSubtitleCodec(dlg.FileName);
+                    if (mc.Length > 0 && !EncodePlanner.IsTextSubtitleCodec(mc))
+                    {
+                        MessageBox.Show(this, "所选 .mks 内为位图字幕（" + mc + "），不支持烧录，仅可用于 MKV 软封装。",
+                            AppConfig.EncodeFeatureName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
+                }
                 _uiLoading = true;
                 try
                 {
@@ -3305,7 +3573,7 @@ namespace FixVideoTimeLine
                     sp.IsExternal = true;
                     sp.ExternalPath = path;
                     string ext = Path.GetExtension(path).ToLowerInvariant();
-                    sp.SourceCodec = ext == ".ass" ? "ass" : (ext == ".ssa" ? "ssa" : "subrip");
+                    sp.SourceCodec = SubtitleMatcher.SubtitleCodecFromExt(ext);
                     sp.DisplayName = "外部：" + Path.GetFileName(path);
                     sp.Keep = true;
                     sp.OffsetSeconds = 0;
@@ -3667,7 +3935,7 @@ namespace FixVideoTimeLine
             for (int i = 0; i < items.Count; i++)
             {
                 QueueSnapshotItem it = items[i];
-                string k = EncodePlanner.SourceKey(it.Task.SourcePath);
+                string k = EncodePlanner.QueueKey(it.Task);
                 if (k.Length == 0 || !keys.Add(k)) { dup++; continue; }
                 EncodeTask t = it.Task;
                 t.Capability = _capability;
@@ -3681,6 +3949,7 @@ namespace FixVideoTimeLine
                 qi.Status = StateStatusText(qi.State, qi.Progress, qi.DoneSuffix);
                 _queue.Add(qi);
             }
+            if (_trimFileLocked) SetFileTabEnabled(true);
             RefreshQueueList();
             UpdateBanner();
             int n = _queue.Count;
@@ -3707,6 +3976,7 @@ namespace FixVideoTimeLine
                 + " 个任务吗？（队列文件保留，可用「读取队列」恢复）",
                 AppConfig.EncodeFeatureName, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
             _queue.Clear();
+            if (_trimFileLocked) SetFileTabEnabled(true);
             RefreshQueueList();
             UpdateBanner();
             AppendLogLine(Color.FromArgb(0xB0, 0x50, 0x00),
@@ -3722,6 +3992,10 @@ namespace FixVideoTimeLine
             var sb = new StringBuilder();
             sb.Append("队列 #").Append((index + 1).ToString(CultureInfo.InvariantCulture)).Append("　状态：").Append(q.Status ?? "");
             sb.Append("\r\n源文件：").Append(t.SourcePath ?? "");
+            if (t.HasTrim)
+                sb.Append("\r\n截取：").Append(TrimPlanner.FormatTime(t.TrimStartSeconds)).Append(" – ")
+                    .Append(TrimPlanner.FormatTime(t.TrimStartSeconds + t.TrimDurationSeconds))
+                    .Append("（时长 ").Append(TrimPlanner.FormatTime(t.TrimDurationSeconds)).Append("）");
             sb.Append("\r\n输出：").Append(t.EffectiveTargetPath ?? "");
             sb.Append("\r\n参数：").Append(EncodePlanner.TaskSummaryLine(t));
             if (t.Settings != null)
@@ -3765,6 +4039,12 @@ namespace FixVideoTimeLine
                 t.Settings == null || !t.Settings.UseHardware);
             sb.Append("\r\n链路：").Append(gp.Describe);
             if (!string.IsNullOrEmpty(gp.Warning)) sb.Append("\r\n降级：").Append(gp.Warning);
+            // 源文件原始编码信息（容器/时长/大小/总码率/视频/音频轨/字幕轨）
+            if (t.SourceInfo != null && t.SourceInfo.Probed)
+            {
+                string orig = (t.SourceInfo.Describe() ?? "").Replace("\r\n", "\n").TrimEnd('\n').Replace("\n", "\r\n");
+                if (orig.Length > 0) sb.Append("\r\n\r\n【原始编码信息】\r\n").Append(orig);
+            }
             return sb.ToString();
         }
 
@@ -3885,6 +4165,8 @@ namespace FixVideoTimeLine
                 }
             }
             if (_editing) { MessageBox.Show(this, "正在编辑另一个任务，请先保存或取消当前编辑。", AppConfig.EncodeFeatureName); return; }
+            _trimEditIndices.Remove(idx);
+            _trimAutoEdit = false;
             _editIndex = idx;
             _editTask = _queue[idx].Task.Clone();
             _editing = true;
@@ -4060,17 +4342,43 @@ namespace FixVideoTimeLine
             if (skipNow)
                 AppendLogLine(Color.FromArgb(0xB0, 0x50, 0x00), "排队任务修改后目标已存在，已标记为跳过。");
             ExitEditMode(true);
+            AdvanceTrimEdit();
             RefreshQueueList();
         }
 
         private void OnCancelEdit()
         {
+            _trimEditIndices.Clear();
             ExitEditMode(false);
+            // 取消编辑后仍保持「文件」页锁定（队列里还有截取任务）
+            if (_trimFileLocked && _tabs != null) _tabs.SelectedIndex = 1;
+        }
+
+        /// <summary>保存完一个截取任务后，自动进入下一个未保存的截取任务编辑态（仍停留在视频页）。</summary>
+        private void AdvanceTrimEdit()
+        {
+            if (_trimEditIndices.Count == 0) return;
+            int cur = _trimEditIndices[0];
+            _trimEditIndices.RemoveAt(0);
+            while (_trimEditIndices.Count > 0)
+            {
+                int next = _trimEditIndices[0];
+                if (next >= 0 && next < _queue.Count && _queue[next] != null && _queue[next].Task != null
+                    && _queue[next].Task.HasTrim)
+                {
+                    BeginTrimEdit(next);
+                    if (_tabs != null) _tabs.SelectedIndex = 1;
+                    return;
+                }
+                _trimEditIndices.RemoveAt(0);
+            }
+            if (_trimFileLocked && _tabs != null) _tabs.SelectedIndex = 1;
         }
 
         private void ExitEditMode(bool reload)
         {
             _editing = false;
+            _trimAutoEdit = false;
             _editIndex = -1;
             _editTask = null;
             UpdateBanner();
@@ -4106,7 +4414,19 @@ namespace FixVideoTimeLine
             }
             _queue.RemoveAt(idx);
             if (_editing && _editIndex > idx) _editIndex--;
+            if (_trimFileLocked && !QueueHasTrimTask()) SetFileTabEnabled(true);
             RefreshQueueList();
+        }
+
+        /// <summary>队列里是否还有截取任务（有则「文件」页保持锁定）。</summary>
+        private bool QueueHasTrimTask()
+        {
+            for (int i = 0; i < _queue.Count; i++)
+            {
+                EncodeTask t = _queue[i].Task;
+                if (t != null && t.HasTrim) return true;
+            }
+            return false;
         }
 
         // ======================= 执行 =======================
@@ -4151,7 +4471,7 @@ namespace FixVideoTimeLine
                     var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     for (int i = 0; i < _queue.Count; i++)
                     {
-                        string k = EncodePlanner.SourceKey(_queue[i].Task != null ? _queue[i].Task.SourcePath : null);
+                        string k = EncodePlanner.QueueKey(_queue[i].Task);
                         if (k.Length > 0) keys.Add(k);
                     }
                     var files = new List<string>();
@@ -4424,8 +4744,18 @@ namespace FixVideoTimeLine
             if (_busyIo) { MessageBox.Show(this, "正在读取媒体信息或扫描文件夹，请稍候再开始。", AppConfig.EncodeFeatureName); return; }
             if (_editing)
             {
-                MessageBox.Show(this, "正在编辑队列任务，请先保存或取消编辑。", AppConfig.EncodeFeatureName);
-                return;
+                if (_trimAutoEdit)
+                {
+                    // 精确交接自动进入的编辑态：点开始编码时先自动保存当前任务（并结束编辑）
+                    _trimEditIndices.Clear();
+                    OnSaveEdit();
+                    if (_editing) return;
+                }
+                else
+                {
+                    MessageBox.Show(this, "正在编辑队列任务，请先保存或取消编辑。", AppConfig.EncodeFeatureName);
+                    return;
+                }
             }
             if (_queue.Count == 0)
             {
@@ -4998,6 +5328,15 @@ namespace FixVideoTimeLine
                 AppendLogLine(Color.FromArgb(0xB0, 0x50, 0x00), "正在停止并关闭：等待当前任务收尾完成…");
                 e.Cancel = true;   // 等后台收尾（终止子进程/关日志/关窗）完成后再真正关闭
                 return;
+            }
+            if (_editing)
+            {
+                if (MessageBox.Show(this, "正在编辑队列任务，关闭窗口将放弃未保存的修改。确定关闭吗？",
+                    AppConfig.EncodeFeatureName, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+                {
+                    e.Cancel = true;
+                    return;
+                }
             }
             _formClosing = true;
             _ioStop = true;

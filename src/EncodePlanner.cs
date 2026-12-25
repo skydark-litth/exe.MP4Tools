@@ -782,6 +782,11 @@ namespace FixVideoTimeLine
         // 软字幕（可多条，仅 MKV）
         public List<SubtitleTrackPlan> SoftSubtitles = new List<SubtitleTrackPlan>();
 
+        // 视频截取（来自「视频截取」窗口的精确重编码交接；0 = 不截取，整段处理）
+        public double TrimStartSeconds = 0;
+        public double TrimDurationSeconds = 0;
+        public bool HasTrim { get { return TrimDurationSeconds > 0.0005; } }
+
         // 规范化时产生的派生状态
         public bool AutoSwitchedToMkv = false;
         public string ContainerNote = "";
@@ -810,6 +815,8 @@ namespace FixVideoTimeLine
             t.BurnOffsetSeconds = BurnOffsetSeconds;
             if (SoftSubtitles != null)
                 for (int i = 0; i < SoftSubtitles.Count; i++) t.SoftSubtitles.Add(SoftSubtitles[i].Clone());
+            t.TrimStartSeconds = TrimStartSeconds;
+            t.TrimDurationSeconds = TrimDurationSeconds;
             t.AutoSwitchedToMkv = AutoSwitchedToMkv;
             t.ContainerNote = ContainerNote;
             t.OverwriteDowngraded = OverwriteDowngraded;
@@ -882,6 +889,8 @@ namespace FixVideoTimeLine
         public int SubtitleIndex;
         public string Output = "";
         public string Format = "srt";
+        /// <summary>true = 需要转码为目标字幕格式（如 .mks 内 ass 轨抽取为 srt 烧录时 copy 不支持跨格式）。</summary>
+        public bool Transcode;
     }
 
     internal class EncodeCommand
@@ -1327,11 +1336,13 @@ namespace FixVideoTimeLine
             if (t.AudioTracks == null) t.AudioTracks = new List<AudioTrackPlan>();
             if (t.SoftSubtitles == null) t.SoftSubtitles = new List<SubtitleTrackPlan>();
             t.NormalizeWarning = "";
+            // 截取参数归一：非法值按不截取处理
+            if (double.IsNaN(t.TrimStartSeconds) || double.IsInfinity(t.TrimStartSeconds) || t.TrimStartSeconds < 0) t.TrimStartSeconds = 0;
+            if (double.IsNaN(t.TrimDurationSeconds) || double.IsInfinity(t.TrimDurationSeconds) || t.TrimDurationSeconds < 0.0005) t.TrimDurationSeconds = 0;
 
-            // 1) 容器自动锁定 MKV（多音轨 / 软字幕）
+            // 1) 容器自动锁定 MKV（多音轨 / 软字幕）；条件取消后自动切回 MP4
             string lockReason;
             bool locked = IsContainerLocked(t, out lockReason);
-            string notes = "";
             if (locked)
             {
                 if (t.Settings.Container == EncodeContainer.Mp4)
@@ -1339,15 +1350,23 @@ namespace FixVideoTimeLine
                     t.Settings.Container = EncodeContainer.Mkv;
                     t.AutoSwitchedToMkv = true;
                 }
-                notes = "容器已自动切换为 MKV 并锁定：" + lockReason;
+                t.ContainerNote = "容器已自动切换为 MKV 并锁定：" + lockReason;
             }
             else
             {
-                t.ContainerNote = "";
+                if (t.AutoSwitchedToMkv && t.Settings.Container == EncodeContainer.Mkv)
+                {
+                    // 之前因多音轨/软字幕自动切到 MKV，现在条件已取消（如只剩 1 条音轨）→ 自动切回 MP4
+                    t.Settings.Container = EncodeContainer.Mp4;
+                    t.AutoSwitchedToMkv = false;
+                    t.ContainerNote = "多音轨/软字幕条件已取消，已自动切回 MP4";
+                }
+                else
+                {
+                    t.AutoSwitchedToMkv = false;
+                    t.ContainerNote = "";
+                }
             }
-            if (locked) t.ContainerNote = notes;
-            else if (t.AutoSwitchedToMkv && t.Settings.Container == EncodeContainer.Mkv)
-                t.ContainerNote = "已因多音轨/多字幕切换为 MKV（条件取消后不自动切回）";
 
             // 2) 音轨：偏移要求重编码；MP4 下不兼容的 copy 强制转 AAC
             var warns = new List<string>();
@@ -1526,6 +1545,12 @@ namespace FixVideoTimeLine
             catch { return path.Trim().TrimEnd('\\', '/').ToUpperInvariant(); }
         }
 
+        /// <summary>队列去重键：无截取时等同 SourceKey；有截取时追加区间（同源不同区间可分别入队）。</summary>
+        public static string QueueKey(EncodeTask t)
+        {
+            return TrimPlanner.QueueKey(t);
+        }
+
         /// <summary>路径的直接父目录名是否为重编码默认输出目录 encoded。</summary>
         public static bool IsInEncodeOutDir(string path)
         {
@@ -1619,7 +1644,18 @@ namespace FixVideoTimeLine
         public static string VideoSummary(EncodeTask t)
         {
             if (t == null) return "";
-            if (t.Settings.VideoCodec == VideoCodecKind.Copy) return "视频流复制（不重编码）";
+            string prefix = "";
+            if (t.HasTrim)
+            {
+                prefix = "截取 " + TrimPlanner.FormatTime(t.TrimStartSeconds) + "–"
+                    + TrimPlanner.FormatTime(t.TrimStartSeconds + t.TrimDurationSeconds) + " ";
+            }
+            if (t.Settings.VideoCodec == VideoCodecKind.Copy) return prefix + "视频流复制（不重编码）";
+            return prefix + VideoSummaryCore(t);
+        }
+
+        private static string VideoSummaryCore(EncodeTask t)
+        {
             var s = new List<string>();
             s.Add(VideoCodecLabel(t.Settings.VideoCodec) + (t.Settings.UseHardware ? " 硬" + HardwareLabel(t.Settings.Hardware) : " 软"));
             if (t.Settings.ResolutionMode != "original")
@@ -1966,6 +2002,170 @@ namespace FixVideoTimeLine
             return format == "ass" ? ".ass" : ".srt";
         }
 
+        /// <summary>是否为 .mks（Matroska 字幕集）文件。</summary>
+        public static bool IsMksSubtitlePath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            try { return string.Equals(Path.GetExtension(path), ".mks", StringComparison.OrdinalIgnoreCase); }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// 为 .mks 外部字幕构造抽取（烧录用）：按 mks 内文本轨编码生成临时 srt/ass；
+        /// 含位图字幕（pgs/dvd/dvb/xsub）返回 false 并给出原因。codec 通过 ffprobe 读取第 0 条字幕轨的 codec_name。
+        /// </summary>
+        public static bool TryBuildMksBurnExtract(EncodeTask task, string mksPath, List<SubtitleExtract> extracts,
+            out string burnPath, out string error)
+        {
+            burnPath = null;
+            error = "";
+            if (!IsMksSubtitlePath(mksPath)) { error = "不是 .mks 文件"; return false; }
+            string codec = ProbeFirstSubtitleCodec(mksPath);
+            if (codec.Length == 0)
+            {
+                error = "无法读取 .mks 内字幕轨（文件损坏或无字幕轨）";
+                return false;
+            }
+            if (!IsTextSubtitleCodec(codec))
+            {
+                error = ".mks 内为位图字幕（" + codec + "），不支持烧录，仅可 MKV 软封装";
+                return false;
+            }
+            string format = (codec == "ass" || codec == "ssa") ? "ass" : "srt";
+            string hash = Path.GetFileNameWithoutExtension(OutputPlanner.TempFileName(task.SourcePath));
+            string outPath = Path.Combine(AppConfig.TempRoot, hash + "_burnmks_" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp" + SubtitleExt(format));
+            var ex = new SubtitleExtract();
+            ex.Source = mksPath;
+            ex.SubtitleIndex = 0;
+            ex.Output = outPath;
+            ex.Format = format;
+            ex.Transcode = true;   // 跨容器/跨格式 copy 可能失败，统一转码
+            extracts.Add(ex);
+            burnPath = outPath;
+            return true;
+        }
+
+        /// <summary>测试用：指定探测用的 ffmpeg.exe（生产环境留空，按 exe 目录自动查找）。</summary>
+        public static string FfmpegExeHint = "";
+
+        /// <summary>用 ffprobe（缺失时回退 ffmpeg -i 文本解析）读文件第 0 条字幕轨编码；失败返回空串。</summary>
+        public static string ProbeFirstSubtitleCodec(string file)
+        {
+            string ff = "";
+            try
+            {
+                if (!string.IsNullOrEmpty(FfmpegExeHint) && File.Exists(FfmpegExeHint)) ff = FfmpegExeHint;
+                if (ff.Length == 0)
+                {
+                    string a = Path.Combine(AppConfig.FfmpegDir, "ffmpeg.exe");
+                    string b = Path.Combine(AppConfig.Root, "ffmpeg.exe");
+                    if (File.Exists(a)) ff = a;
+                    else if (File.Exists(b)) ff = b;
+                }
+            }
+            catch { }
+            if (string.IsNullOrEmpty(ff)) return "";
+            string dir = "";
+            try { dir = Path.GetDirectoryName(ff); } catch { }
+            string ffprobe = string.IsNullOrEmpty(dir) ? "" : Path.Combine(dir, "ffprobe.exe");
+            try
+            {
+                if (ffprobe.Length > 0 && File.Exists(ffprobe))
+                {
+                    string args = "-v error -select_streams s:0 -show_entries stream=codec_name -of default=nw=1:nk=1 "
+                        + FixEngine.QuoteArg(file);
+                    int code;
+                    string o = ReadProbeText(ffprobe, args, 15000, out code);
+                    string c = (o ?? "").Trim().ToLowerInvariant();
+                    if (IsCodecToken(c)) return c;
+                }
+                if (File.Exists(ff))
+                {
+                    string args = "-hide_banner -i " + FixEngine.QuoteArg(file);
+                    int code;
+                    string txt = ReadProbeText(ff, args, 15000, out code);
+                    if (!string.IsNullOrEmpty(txt))
+                    {
+                        string[] lines = txt.Replace("\r", "").Split('\n');
+                        for (int i = 0; i < lines.Length; i++)
+                        {
+                            string ln = lines[i].Trim();
+                            int si = ln.IndexOf("Subtitle:", StringComparison.OrdinalIgnoreCase);
+                            if (si < 0) continue;
+                            string rest = ln.Substring(si + 9).Trim();
+                            int sp = rest.IndexOf(' ');
+                            string c = (sp > 0 ? rest.Substring(0, sp) : rest).Trim().ToLowerInvariant();
+                            if (c.Length > 0) return c;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        /// <summary>codec 名只允许小写字母/数字/下划线（过滤 ffprobe 写入 stderr 的错误文本）。</summary>
+        private static bool IsCodecToken(string s)
+        {
+            if (string.IsNullOrEmpty(s) || s.Length > 40) return false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) return false;
+            }
+            return true;
+        }
+
+        /// <summary>异步读取子进程 stdout+stderr 文本（避免管道缓冲区满导致死锁），超时强制结束。</summary>
+        private static string ReadProbeText(string exe, string args, int timeoutMs, out int exitCode)
+        {
+            exitCode = -1;
+            var psi = new System.Diagnostics.ProcessStartInfo();
+            psi.FileName = exe;
+            psi.Arguments = args;
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            psi.StandardOutputEncoding = Encoding.UTF8;
+            psi.StandardErrorEncoding = Encoding.UTF8;
+            var outBuf = new StringBuilder();
+            var errBuf = new StringBuilder();
+            var gate = new object();
+            using (var p = new System.Diagnostics.Process())
+            {
+                p.StartInfo = psi;
+                p.OutputDataReceived += delegate(object s, System.Diagnostics.DataReceivedEventArgs e)
+                {
+                    if (e.Data == null) return;
+                    lock (gate) { outBuf.Append(e.Data).Append('\n'); }
+                };
+                p.ErrorDataReceived += delegate(object s, System.Diagnostics.DataReceivedEventArgs e)
+                {
+                    if (e.Data == null) return;
+                    lock (gate) { errBuf.Append(e.Data).Append('\n'); }
+                };
+                try
+                {
+                    p.Start();
+                    p.BeginOutputReadLine();
+                    p.BeginErrorReadLine();
+                    if (!p.WaitForExit(timeoutMs))
+                    {
+                        try { p.Kill(); } catch { }
+                        try { p.WaitForExit(2000); } catch { }
+                    }
+                    else
+                    {
+                        try { exitCode = p.ExitCode; } catch { exitCode = -1; }
+                    }
+                    try { p.WaitForExit(); } catch { }
+                }
+                catch { return ""; }
+                lock (gate) { return outBuf.ToString() + errBuf.ToString(); }
+            }
+        }
+
         private static string ExtractSubtitleFile(EncodeTask task, int subIndex, string tag, List<SubtitleExtract> extracts)
         {
             string codec = "";
@@ -2018,6 +2218,8 @@ namespace FixVideoTimeLine
             if (plan.DecodeOutputFormat.Length > 0) { args.Add("-hwaccel_output_format"); args.Add(plan.DecodeOutputFormat); }
             // 全 GPU 链下滤镜线程无需占满 CPU
             if (plan.Tier == 1) { args.Add("-filter_threads"); args.Add("2"); args.Add("-filter_complex_threads"); args.Add("2"); }
+            // 截取：-ss 必须在第一个 -i 之前（输入定位），只作用于源视频输入
+            if (task.HasTrim) { args.Add("-ss"); args.Add(TrimPlanner.SecondsArg(task.TrimStartSeconds)); }
             args.Add("-i"); args.Add(task.SourcePath);
 
             // ---- 外部音轨输入 ----
@@ -2059,7 +2261,21 @@ namespace FixVideoTimeLine
                 string burnPath = null;
                 if (task.BurnSourceKind == SubKind.External)
                 {
-                    if (!string.IsNullOrEmpty(task.BurnExternalPath)) burnPath = task.BurnExternalPath;
+                    if (!string.IsNullOrEmpty(task.BurnExternalPath))
+                    {
+                        if (IsMksSubtitlePath(task.BurnExternalPath))
+                        {
+                            string mksOut, mksErr;
+                            if (TryBuildMksBurnExtract(task, task.BurnExternalPath, cmd.Extracts, out mksOut, out mksErr))
+                                burnPath = mksOut;
+                            else
+                            {
+                                cmd.Warnings.Add(mksErr + "，已跳过烧录");
+                                doBurn = false;
+                            }
+                        }
+                        else burnPath = task.BurnExternalPath;
+                    }
                 }
                 else
                 {
@@ -2088,10 +2304,10 @@ namespace FixVideoTimeLine
                     string subFilter = "subtitles=filename='" + esp + "'";
                     if (!isAss) subFilter += ":force_style='" + BuildForceStyle(st.SubtitleStyle) + "'";
                     double delay = task.BurnOffsetSeconds;
-                    if (Math.Abs(delay) > 0.0005)
+                    // 截取后输出时间轴从 TrimStart 开始：字幕时间轴整体前移 TrimStart，再叠加延迟
+                    double shift = (task.HasTrim ? task.TrimStartSeconds : 0) - delay;
+                    if (Math.Abs(shift) > 0.0005)
                     {
-                        // 目标：字幕延后 delay 秒（负=提前）。给视频帧加 -delay 的位移。
-                        double shift = -delay;
                         string pre = "setpts=PTS" + (shift >= 0 ? "+" : "-")
                             + Math.Abs(shift).ToString("0.###", CultureInfo.InvariantCulture) + "/TB";
                         string post = "setpts=PTS" + (shift >= 0 ? "-" : "+")
@@ -2181,12 +2397,14 @@ namespace FixVideoTimeLine
                     if (!sp.Keep) continue;
                     double off = sp.OffsetSeconds;
                     if (!IsTextSubtitleCodec(sp.SourceCodec)) off = 0;
+                    // 截取后输出时间轴从 TrimStart 开始：外部/抽取字幕需减去 TrimStart 才能对齐
+                    double trimOff = off - (task.HasTrim ? task.TrimStartSeconds : 0);
                     if (sp.IsExternal)
                     {
                         if (string.IsNullOrEmpty(sp.ExternalPath)) { cmd.Warnings.Add("外部软字幕路径为空，已跳过"); continue; }
-                        if (Math.Abs(off) > 0.0005)
+                        if (Math.Abs(trimOff) > 0.0005)
                         {
-                            args.Add("-itsoffset"); args.Add(off.ToString("0.###", CultureInfo.InvariantCulture));
+                            args.Add("-itsoffset"); args.Add(trimOff.ToString("0.###", CultureInfo.InvariantCulture));
                         }
                         args.Add("-i"); args.Add(sp.ExternalPath);
                         softMapRefs.Add(nextInput.ToString(CultureInfo.InvariantCulture) + ":s:0");
@@ -2194,10 +2412,10 @@ namespace FixVideoTimeLine
                     }
                     else
                     {
-                        if (Math.Abs(off) > 0.0005)
+                        if (Math.Abs(trimOff) > 0.0005)
                         {
                             string tmp = ExtractSubtitleFile(task, sp.SourceIndex, "soft" + i.ToString(CultureInfo.InvariantCulture), cmd.Extracts);
-                            args.Add("-itsoffset"); args.Add(off.ToString("0.###", CultureInfo.InvariantCulture));
+                            args.Add("-itsoffset"); args.Add(trimOff.ToString("0.###", CultureInfo.InvariantCulture));
                             args.Add("-i"); args.Add(tmp);
                             softMapRefs.Add(nextInput.ToString(CultureInfo.InvariantCulture) + ":s:0");
                             nextInput++;
@@ -2313,6 +2531,8 @@ namespace FixVideoTimeLine
             }
 
             AddSourceMetadata(args, cmd, task, keptAudio, container);
+            // 截取：-t 放在输出选项位，只限制输出时长（外部音轨/字幕输入不受影响）
+            if (task.HasTrim) { args.Add("-t"); args.Add(TrimPlanner.SecondsArg(task.TrimDurationSeconds)); }
             args.Add(cmd.WritePath);
             return cmd;
         }
@@ -2344,7 +2564,9 @@ namespace FixVideoTimeLine
             AddColorArg(args, "-colorspace", mi.ColorSpace);
             AddColorArg(args, "-color_range", mi.ColorRange);
             args.Add("-map_metadata"); args.Add("0");
-            args.Add("-map_chapters"); args.Add("0");
+            // 截取后章节时间轴不再对应：丢弃章节
+            if (task.HasTrim) { args.Add("-map_chapters"); args.Add("-1"); }
+            else { args.Add("-map_chapters"); args.Add("0"); }
             for (int k = 0; k < keptAudio.Count; k++)
             {
                 AudioTrackPlan a = keptAudio[k];
@@ -2373,7 +2595,7 @@ namespace FixVideoTimeLine
             a.Add("-y");
             a.Add("-i"); a.Add(ex.Source);
             a.Add("-map"); a.Add("0:s:" + ex.SubtitleIndex.ToString(CultureInfo.InvariantCulture));
-            a.Add("-c:s"); a.Add("copy");
+            a.Add("-c:s"); a.Add(ex.Transcode ? (ex.Format == "ass" ? "ass" : "srt") : "copy");
             a.Add("-f"); a.Add(ex.Format == "ass" ? "ass" : "srt");
             a.Add(ex.Output);
             return a;
@@ -2412,6 +2634,8 @@ namespace FixVideoTimeLine
             XmlStore.Elem(e, "BurnEmbeddedIndex", t.BurnEmbeddedIndex.ToString(CultureInfo.InvariantCulture));
             XmlStore.Elem(e, "BurnExternalPath", t.BurnExternalPath);
             XmlStore.Elem(e, "BurnOffsetSeconds", XmlStore.Num(t.BurnOffsetSeconds));
+            XmlStore.Elem(e, "TrimStartSeconds", XmlStore.Num(t.TrimStartSeconds));
+            XmlStore.Elem(e, "TrimDurationSeconds", XmlStore.Num(t.TrimDurationSeconds));
             EncodeSettingsXml.Write(e, t.Settings);
             WriteMediaInfo(e, t.SourceInfo);
             WriteAudioTracks(e, t.AudioTracks);
@@ -2438,6 +2662,8 @@ namespace FixVideoTimeLine
             t.BurnEmbeddedIndex = XmlStore.Int(e, "BurnEmbeddedIndex", t.BurnEmbeddedIndex);
             t.BurnExternalPath = XmlStore.Str(e, "BurnExternalPath", t.BurnExternalPath);
             t.BurnOffsetSeconds = XmlStore.Dbl(e, "BurnOffsetSeconds", t.BurnOffsetSeconds);
+            t.TrimStartSeconds = XmlStore.Dbl(e, "TrimStartSeconds", t.TrimStartSeconds);
+            t.TrimDurationSeconds = XmlStore.Dbl(e, "TrimDurationSeconds", t.TrimDurationSeconds);
             t.Settings = EncodeSettingsXml.Read(e);
             t.SourceInfo = ReadMediaInfo(e);
             t.AudioTracks = ReadAudioTracks(e);
@@ -2757,6 +2983,7 @@ namespace FixVideoTimeLine
             if (e == ".pjs") return "pjs";
             if (e == ".stl") return "stl";
             if (e == ".sub") return "microdvd";
+            if (e == ".mks") return "mks";
             return "subrip";
         }
 
@@ -2839,6 +3066,12 @@ namespace FixVideoTimeLine
                 // VobSub 位图 .sub 不能烧录，也不适合单文件软封装
                 if (string.Equals(Path.GetExtension(f), ".sub", StringComparison.OrdinalIgnoreCase)
                     && !IsTextSubtitleFile(f)) continue;
+                // .mks 若只含位图字幕（PGS/DVD/DVB/XSUB）不能烧录也不适合软封装：直接排除
+                if (EncodePlanner.IsMksSubtitlePath(f))
+                {
+                    string mc = EncodePlanner.ProbeFirstSubtitleCodec(f);
+                    if (mc.Length > 0 && !EncodePlanner.IsTextSubtitleCodec(mc)) continue;
+                }
                 var c = new Candidate();
                 c.Path = f;
                 c.Extra = extra.Length;

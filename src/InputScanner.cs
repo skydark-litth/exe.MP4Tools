@@ -198,6 +198,24 @@ namespace FixVideoTimeLine
             return a;
         }
 
+        /// <summary>
+        /// 文件夹选择框起始目录：上次所选文件夹的上级文件夹；未选过、路径为空或上级不存在返回 null
+        /// （由系统默认根节点开始）。仅运行内记忆，不写盘。
+        /// </summary>
+        public static string ParentFolderForPicker(string lastPicked)
+        {
+            if (string.IsNullOrEmpty(lastPicked)) return null;
+            try
+            {
+                string p = lastPicked.TrimEnd('\\', '/');
+                if (p.Length == 0) return null;
+                string parent = Path.GetDirectoryName(p);
+                if (!string.IsNullOrEmpty(parent) && Directory.Exists(parent)) return parent;
+            }
+            catch { }
+            return null;
+        }
+
         /// <summary>路径的直接父目录名是否为输出子目录名（genpts）。
         /// 只检查直接父目录，不再按任意祖先目录名误判；斜杠/反斜杠分隔均支持。</summary>
         public static bool IsUnderOutputDir(string fullPath)

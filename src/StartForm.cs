@@ -37,9 +37,12 @@ namespace FixVideoTimeLine
         private Label _lblName;
         private Label _lblDesc;
         private Button _btnStart;
-        private Label _lblFfStatus;
-        private ProgressBar _pgFf;
-        private Button _btnRetryFf;
+        private Panel _statusBar;
+        private Label _lblStatus;
+        private System.Windows.Forms.Timer _statusTimer;
+        private string _statusText = "";
+        private int _statusOffset;
+        private bool _ffCanRetry;
         private volatile bool _ffStop;
         private bool _ffBusy;
         private bool _ffReady;
@@ -49,6 +52,7 @@ namespace FixVideoTimeLine
 
         public StartForm()
         {
+            Icon = AppIcon.Load();
             InitializeUi();
             Shown += delegate { StartFfmpegCheck(); };
             FormClosing += delegate(object s, FormClosingEventArgs e)
@@ -58,8 +62,7 @@ namespace FixVideoTimeLine
                     // 下载中关闭：先取消并等待后台完成清理（分段/临时文件）后再真正关闭
                     _ffStop = true;
                     _closeAfterCancel = true;
-                    _lblFfStatus.ForeColor = Color.FromArgb(0xB0, 0x50, 0x00);
-                    _lblFfStatus.Text = "正在取消下载并清理临时文件…";
+                    SetStatus("正在取消下载并清理临时文件…", Color.FromArgb(0xB0, 0x50, 0x00));
                     e.Cancel = true;
                     return;
                 }
@@ -68,6 +71,7 @@ namespace FixVideoTimeLine
             FormClosed += delegate
             {
                 _ffStop = true;
+                if (_statusTimer != null) { _statusTimer.Stop(); _statusTimer.Dispose(); _statusTimer = null; }
                 if (_descFont != null) _descFont.Dispose();
                 if (_itemFontBold != null) _itemFontBold.Dispose();
                 if (_itemFont != null) _itemFont.Dispose();
@@ -112,12 +116,21 @@ namespace FixVideoTimeLine
                        "支持队列、右键编辑/上移/下移/删除、并发数 1-5（1 为单线程），配置组保存与切换。",
                 CreateForm = delegate { return new EncodeForm(); }
             });
+            _features.Add(new FeatureItem
+            {
+                Name = AppConfig.TrimFeatureName,
+                Desc = "按时间区间截取视频片段：拖动进度条松手显示精确帧，可设为起点/终点，\r\n" +
+                       "并显示该时间点的前/后关键帧与关键帧预览图，便于判断是否需要精确重编码。\r\n\r\n" +
+                       "无损复制：保持源容器、不重新编码，直接生成片段；精确重编码：把区间交给「视频重编码」\r\n" +
+                       "窗口按编码配置处理。同一视频可添加多个区间，每个区间生成一个片段。",
+                CreateForm = delegate { return new TrimForm(); }
+            });
 
             // ---- 左侧：功能按钮 ----
             var gbFunc = new GroupBox();
             gbFunc.Text = "功能";
             gbFunc.Location = new Point(16, 16);
-            gbFunc.Size = new Size(214, 368);
+            gbFunc.Size = new Size(214, 364);
             Controls.Add(gbFunc);
 
             for (int i = 0; i < _features.Count; i++)
@@ -132,35 +145,11 @@ namespace FixVideoTimeLine
                 _featureButtons.Add(b);
             }
 
-            // FFmpeg 预检 / 自动下载状态区（位于左侧功能按钮下方）
-            _lblFfStatus = new Label();
-            _lblFfStatus.AutoSize = false;
-            _lblFfStatus.Location = new Point(14, 174);
-            _lblFfStatus.Size = new Size(186, 66);
-            _lblFfStatus.Font = _uiFont;
-            _lblFfStatus.ForeColor = Color.FromArgb(0x55, 0x55, 0x55);
-            _lblFfStatus.Text = "正在检查 FFmpeg…";
-            gbFunc.Controls.Add(_lblFfStatus);
-
-            _pgFf = new ProgressBar();
-            _pgFf.Location = new Point(18, 246);
-            _pgFf.Size = new Size(178, 14);
-            _pgFf.Style = ProgressBarStyle.Marquee;
-            gbFunc.Controls.Add(_pgFf);
-
-            _btnRetryFf = new Button();
-            _btnRetryFf.Text = "重试下载";
-            _btnRetryFf.Location = new Point(18, 268);
-            _btnRetryFf.Size = new Size(120, 32);
-            _btnRetryFf.Visible = false;
-            _btnRetryFf.Click += delegate { StartFfmpegCheck(); };
-            gbFunc.Controls.Add(_btnRetryFf);
-
             // ---- 右侧：说明 + 启动 ----
             var gbDesc = new GroupBox();
             gbDesc.Text = "说明";
             gbDesc.Location = new Point(244, 16);
-            gbDesc.Size = new Size(440, 368);
+            gbDesc.Size = new Size(440, 364);
             Controls.Add(gbDesc);
 
             _lblName = new Label();
@@ -192,7 +181,93 @@ namespace FixVideoTimeLine
             _btnStart.BringToFront();
             AcceptButton = _btnStart;
 
+            // ---- 底部状态栏：只显示一行文本，超出不换行、水平滚动；后续所有启动页状态提示都走这里 ----
+            _statusBar = new Panel();
+            _statusBar.Location = new Point(0, 388);
+            _statusBar.Size = new Size(700, 32);
+            _statusBar.BackColor = Color.FromArgb(0xF2, 0xF2, 0xF2);
+            _statusBar.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom;
+            _statusBar.Paint += delegate(object s, PaintEventArgs pe)
+            {
+                using (var pen = new Pen(Color.FromArgb(0xD0, 0xD0, 0xD0)))
+                {
+                    pe.Graphics.DrawLine(pen, 0, 0, _statusBar.Width, 0);
+                }
+            };
+            Controls.Add(_statusBar);
+
+            _lblStatus = new Label();
+            _lblStatus.AutoSize = false;
+            _lblStatus.AutoEllipsis = false;
+            _lblStatus.UseMnemonic = false;
+            _lblStatus.Location = new Point(8, 6);
+            _lblStatus.Size = new Size(684, 20);
+            _lblStatus.Font = _uiFont;
+            _lblStatus.ForeColor = Color.FromArgb(0x55, 0x55, 0x55);
+            _lblStatus.TextAlign = ContentAlignment.MiddleLeft;
+            _lblStatus.Anchor = AnchorStyles.Left | AnchorStyles.Top;
+            _lblStatus.Cursor = Cursors.Default;
+            _lblStatus.Click += delegate { if (_ffCanRetry && !_ffBusy) StartFfmpegCheck(); };
+            _statusBar.Controls.Add(_lblStatus);
+
+            _statusTimer = new System.Windows.Forms.Timer();
+            _statusTimer.Interval = 50;
+            _statusTimer.Tick += delegate { ScrollStatusTick(); };
+
             SelectFeature(0);
+            SetStatus("正在检查 FFmpeg…", Color.FromArgb(0x55, 0x55, 0x55));
+        }
+
+        /// <summary>设置启动页底部状态栏文本：单行、不换行，超宽时水平滚动。后续新增状态提示统一调用此方法。</summary>
+        private void SetStatus(string text, Color color)
+        {
+            _statusText = text ?? "";
+            _statusOffset = 0;
+            if (_lblStatus == null) return;
+            _lblStatus.ForeColor = color;
+            UpdateStatusDisplay();
+        }
+
+        private const int StatusPadLeft = 8;
+
+        private void UpdateStatusDisplay()
+        {
+            if (_lblStatus == null) return;
+            int available = _statusBar.ClientSize.Width - StatusPadLeft * 2;
+            string oneLine = _statusText.Replace("\r", "").Replace("\n", " ");
+            int textWidth = TextRenderer.MeasureText(oneLine, _lblStatus.Font).Width;
+            if (textWidth <= available)
+            {
+                // 放得下：停表，单行静态显示
+                _statusTimer.Stop();
+                _statusOffset = 0;
+                _lblStatus.Text = oneLine;
+                _lblStatus.Left = StatusPadLeft;
+                _lblStatus.Width = available;
+                return;
+            }
+            // 放不下：标签宽度设为整段文本宽（不换行），由状态栏裁剪，靠左移实现水平滚动
+            _lblStatus.Text = oneLine + "        ";
+            _lblStatus.Width = TextRenderer.MeasureText(_lblStatus.Text, _lblStatus.Font).Width + 8;
+            _statusOffset = 0;
+            _lblStatus.Left = StatusPadLeft;
+            if (!_statusTimer.Enabled) _statusTimer.Start();
+            ScrollStatusTick();
+        }
+
+        private void ScrollStatusTick()
+        {
+            if (_lblStatus == null) return;
+            int available = _statusBar.ClientSize.Width - StatusPadLeft * 2;
+            int fullWidth = _lblStatus.Width;
+            if (fullWidth <= available)
+            {
+                _statusTimer.Stop();
+                return;
+            }
+            _statusOffset += 2;
+            if (_statusOffset >= fullWidth) _statusOffset = 0;
+            _lblStatus.Left = StatusPadLeft - _statusOffset;
         }
 
         private void Post(Action a)
@@ -207,8 +282,8 @@ namespace FixVideoTimeLine
         {
             if (_ffBusy) return;
             _ffReady = false;
+            _ffCanRetry = false;
             _btnStart.Enabled = false;
-            _btnRetryFf.Visible = false;
 
             string existing = FfmpegManager.Find();
             if (existing != null)
@@ -219,10 +294,7 @@ namespace FixVideoTimeLine
 
             _ffBusy = true;
             _ffStop = false;
-            _pgFf.Visible = true;
-            _pgFf.Style = ProgressBarStyle.Marquee;
-            _lblFfStatus.ForeColor = Color.FromArgb(0xB0, 0x50, 0x00);
-            _lblFfStatus.Text = "未找到 FFmpeg，正在自动下载完整版（约 250 MB）…";
+            SetStatus("未找到 FFmpeg，正在自动下载完整版（约 250 MB）…", Color.FromArgb(0xB0, 0x50, 0x00));
 
             var th = new Thread(delegate()
             {
@@ -236,8 +308,7 @@ namespace FixVideoTimeLine
                         {
                             if (_ffBusy && !_ffReady && !IsDisposed)
                             {
-                                _lblFfStatus.ForeColor = Color.FromArgb(0xB0, 0x50, 0x00);
-                                _lblFfStatus.Text = m ?? "";
+                                SetStatus(m ?? "", Color.FromArgb(0xB0, 0x50, 0x00));
                             }
                         });
                     }, delegate { return _ffStop; });
@@ -254,24 +325,21 @@ namespace FixVideoTimeLine
         private void FinishFfmpegCheck(string got, Exception err)
         {
             _ffBusy = false;
-            _pgFf.Style = ProgressBarStyle.Blocks;
-            _pgFf.Value = 0;
             if (IsDisposed || Disposing) return;
 
             if (_ffStop)
             {
                 _ffReady = false;
                 _btnStart.Enabled = false;
-                _pgFf.Visible = false;
                 if (_closeAfterCancel)
                 {
                     _closeAfterCancel = false;
                     Close();
                     return;
                 }
-                _btnRetryFf.Visible = true;
-                _lblFfStatus.ForeColor = Color.FromArgb(0xC0, 0x30, 0x30);
-                _lblFfStatus.Text = "已取消 FFmpeg 下载（点击重试）";
+                _ffCanRetry = true;
+                _lblStatus.Cursor = Cursors.Hand;
+                SetStatus("已取消 FFmpeg 下载（点击此处重试）", Color.FromArgb(0xC0, 0x30, 0x30));
                 return;
             }
 
@@ -283,16 +351,15 @@ namespace FixVideoTimeLine
 
             _ffReady = false;
             _btnStart.Enabled = false;
-            _pgFf.Visible = false;
-            _btnRetryFf.Visible = true;
-            _lblFfStatus.ForeColor = Color.FromArgb(0xC0, 0x30, 0x30);
+            _ffCanRetry = true;
+            _lblStatus.Cursor = Cursors.Hand;
             if (err != null)
             {
                 string msg = err.Message ?? "";
                 if (msg.Length > 80) msg = msg.Substring(0, 80) + "…";
-                _lblFfStatus.Text = "FFmpeg 下载失败：" + msg + "（点击重试）";
+                SetStatus("FFmpeg 下载失败：" + msg + "（点击此处重试）", Color.FromArgb(0xC0, 0x30, 0x30));
             }
-            else _lblFfStatus.Text = "FFmpeg 未就绪（点击重试）";
+            else SetStatus("FFmpeg 未就绪（点击此处重试）", Color.FromArgb(0xC0, 0x30, 0x30));
         }
 
         private void SetFfReady()
@@ -300,11 +367,10 @@ namespace FixVideoTimeLine
             _ffBusy = false;
             _ffStop = false;
             _ffReady = true;
-            _pgFf.Visible = false;
-            _btnRetryFf.Visible = false;
+            _ffCanRetry = false;
+            _lblStatus.Cursor = Cursors.Default;
             _btnStart.Enabled = true;
-            _lblFfStatus.ForeColor = Color.FromArgb(0x1F, 0x6F, 0x3F);
-            _lblFfStatus.Text = "FFmpeg 已就绪";
+            SetStatus("FFmpeg 已就绪", Color.FromArgb(0x1F, 0x6F, 0x3F));
             StartCapabilityProbe();
         }
 
@@ -313,7 +379,7 @@ namespace FixVideoTimeLine
         {
             if (_capBusy || _capability != null) return;
             _capBusy = true;
-            _lblFfStatus.Text = "FFmpeg 已就绪\r\n正在检测硬件能力…";
+            SetStatus("FFmpeg 已就绪 · 正在检测硬件能力…", Color.FromArgb(0x1F, 0x6F, 0x3F));
             string ff = FfmpegManager.Find();
             var th = new Thread(delegate()
             {
@@ -324,7 +390,8 @@ namespace FixVideoTimeLine
                     _capBusy = false;
                     _capability = cap;
                     if (IsDisposed || Disposing) return;
-                    _lblFfStatus.Text = cap != null ? "FFmpeg 已就绪\r\n" + CapabilityShort(cap) : "FFmpeg 已就绪";
+                    SetStatus(cap != null ? "FFmpeg 已就绪 · " + CapabilityShort(cap) : "FFmpeg 已就绪",
+                        Color.FromArgb(0x1F, 0x6F, 0x3F));
                 });
             });
             th.IsBackground = true;
@@ -358,7 +425,7 @@ namespace FixVideoTimeLine
             if (_selected < 0 || _selected >= _features.Count) return;
             if (!_ffReady || FfmpegManager.Find() == null)
             {
-                MessageBox.Show(this, "FFmpeg 尚未就绪，请等待下载完成或点击「重试下载」。",
+                MessageBox.Show(this, "FFmpeg 尚未就绪，请等待下载完成，或点击底部状态栏重试。",
                     AppConfig.AppName, MessageBoxButtons.OK, MessageBoxIcon.Information);
                 if (!_ffBusy) StartFfmpegCheck();
                 return;

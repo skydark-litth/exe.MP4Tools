@@ -1,8 +1,27 @@
 using System;
+using System.Drawing;
 using System.Windows.Forms;
 
 namespace FixVideoTimeLine
 {
+    /// <summary>加载嵌入程序集的统一主图标（与 exe 桌面图标同源，供标题栏与任务栏使用）。</summary>
+    internal static class AppIcon
+    {
+        public static Icon Load()
+        {
+            try
+            {
+                using (var stream = typeof(AppIcon).Assembly.GetManifestResourceStream("FixVideoTimeLine.app.ico"))
+                {
+                    if (stream != null) return new Icon(stream);
+                }
+            }
+            catch { }
+            try { return Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
+            catch { return null; }
+        }
+    }
+
     internal static class Program
     {
         [STAThread]

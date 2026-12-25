@@ -1,0 +1,1913 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace FixVideoTimeLine
+{
+    /// <summary>
+    /// 视频截取窗口（v2.5 新增）：时间区间截取。
+    /// 预览与定位（进度条松手显示精确帧 + 设为起点/终点 + 前/后关键帧 + 开始/结束关键帧预览图）
+    /// → 时间设置与区间列表（同源多区间）→ 无损复制直接执行 / 精确重编码交接视频重编码窗口。
+    /// </summary>
+    internal class TrimForm : Form
+    {
+        private class TrimJob
+        {
+            public int Index;
+            public TrimRange Range;
+            public string Source = "";
+            public string Target = "";
+            public double ActualStart;
+            public int Progress;
+        }
+
+        // ---------------- 状态 ----------------
+        private string _ffmpeg = "";
+        private string _sourcePath = "";
+        private MediaInfo _mediaInfo;
+        private double _duration;
+        private List<double> _keyframes;
+        private bool _keyframesLoaded;
+        private double _currentTime;
+        private bool _uiLoading;
+        private readonly List<TrimRange> _ranges = new List<TrimRange>();
+        private readonly List<string> _rangeStatus = new List<string>();
+
+        private int _mainSeq;
+        private int _startSeq;
+        private int _endSeq;
+        private double _lastStartPreviewT = -1;
+        private double _lastEndPreviewT = -1;
+
+        private volatile bool _running;
+        private volatile bool _stopRequested;
+        private bool _closeWhenStopped;
+        private volatile bool _formClosing;
+        private volatile bool _ownsLog;
+        private int _concurrency = 2;
+        private int _runConcurrency = 2;
+
+        private readonly object _runGate = new object();
+        private int _runOk, _runFail, _runStop, _runTotal;
+        private List<TrimJob> _jobs;
+        private List<int> _jobProgress;
+        private HashSet<string> _jobReserved;
+
+        // ---------------- 控件 ----------------
+        private TextBox _txtSource;
+        private Button _btnPickSource;
+        private Label _lblMedia;
+        private PictureBox _picPreview;
+        private Label _lblTime;
+        private Button _btnSetStart, _btnSetEnd;
+        private Label _lblKeyInfo;
+        private PictureBox _picStartPrev, _picEndPrev;
+        private Label _lblStartCap, _lblEndCap;
+        private Label _lblHint;
+        private TrimTrackBar _track;
+        private Button _btnPrevFrame, _btnNextFrame;
+        private Button _btnStartMinus, _btnStartPlus, _btnEndMinus, _btnEndPlus;
+        private ComboBox _cmbStep;
+        private TextBox _txtStart, _txtEnd, _txtDur;
+        private Label _lblTimeErr;
+        private Button _btnAddRange, _btnDelRange, _btnClearRanges;
+        private RadioButton _rbCopy, _rbExact;
+        private ListView _lvRanges;
+        private Button _btnRun, _btnStop;
+        private ComboBox _cmbConcurrency;
+        private ProgressBar _pgTotal;
+        private Label _lblStatus;
+        private RichTextBox _txtLog;
+        private Font _monoFont;
+        private Font _timeFont;
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        public TrimForm()
+        {
+            Icon = AppIcon.Load();
+            InitializeUi();
+            Load += delegate { OnFormLoad(); };
+            FormClosing += OnFormClosingHandler;
+        }
+
+        private void OnFormLoad()
+        {
+            _ffmpeg = FfmpegManager.Find();
+            if (string.IsNullOrEmpty(_ffmpeg))
+            {
+                SetStatus("未找到 FFmpeg（将在启动页自动下载完整版）", Color.FromArgb(0xB0, 0x50, 0x00));
+            }
+            else
+            {
+                SetStatus("请选择要截取的视频文件", Color.FromArgb(0x55, 0x55, 0x55));
+            }
+            UpdateModeUi();
+            UpdateRunButtons();
+        }
+
+        // ======================= 界面 =======================
+
+        private void InitializeUi()
+        {
+            Text = AppConfig.TrimFeatureName + "  v" + AppConfig.AppVer;
+            ClientSize = new Size(1200, 946);
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            Font = new Font("Microsoft YaHei UI", 9f);
+            _monoFont = new Font("Consolas", 9f);
+            _timeFont = new Font("Microsoft YaHei UI", 12f, FontStyle.Bold);
+
+            BuildSourceGroup();
+            BuildPreviewGroup();
+            BuildRangeGroup();
+            BuildWorkGroup();
+        }
+
+        private GroupBox MakeGroup(string text, int x, int y, int w, int h)
+        {
+            var g = new GroupBox();
+            g.Text = text;
+            g.Location = new Point(x, y);
+            g.Size = new Size(w, h);
+            Controls.Add(g);
+            return g;
+        }
+
+        private Label MakeLabel(string text, int x, int y, int w, int h, Control parent)
+        {
+            var l = new Label();
+            l.Text = text;
+            l.Location = new Point(x, y);
+            l.Size = new Size(w, h);
+            l.TextAlign = ContentAlignment.MiddleLeft;
+            parent.Controls.Add(l);
+            return l;
+        }
+
+        private TextBox MakeText(int x, int y, int w, int h, Control parent)
+        {
+            var t = new TextBox();
+            t.Location = new Point(x, y);
+            t.Size = new Size(w, h);
+            parent.Controls.Add(t);
+            return t;
+        }
+
+        private Button MakeButton(string text, int x, int y, int w, int h, Control parent)
+        {
+            var b = new Button();
+            b.Text = text;
+            b.Location = new Point(x, y);
+            b.Size = new Size(w, h);
+            parent.Controls.Add(b);
+            return b;
+        }
+
+        private void BuildSourceGroup()
+        {
+            var g = MakeGroup("源文件", 8, 8, 1184, 90);
+            MakeLabel("源文件：", 14, 24, 64, 24, g);
+            _txtSource = MakeText(78, 20, 964, 26, g);
+            _txtSource.ReadOnly = true;
+            _btnPickSource = MakeButton("选择文件…", 1052, 18, 118, 32, g);
+            _btnPickSource.Click += delegate { OnPickSource(); };
+            _lblMedia = MakeLabel("尚未选择文件", 14, 48, 1160, 20, g);
+            _lblMedia.ForeColor = Color.FromArgb(0x55, 0x55, 0x55);
+            _lblMedia.AutoEllipsis = true;
+            _lblMedia.UseMnemonic = false;
+        }
+
+        private void BuildPreviewGroup()
+        {
+            // 预览与定位：左主预览 + 进度条；右侧区间列表（5 列）+ 列表下方 添加/删除/清空；进度条下方为起点/终点设置区（时间/设为起点终点/关键帧信息/关键帧预览图/说明）
+            var g = MakeGroup("预览与定位", 8, 102, 1184, 506);
+
+            _picPreview = new PictureBox();
+            _picPreview.Location = new Point(14, 24);
+            _picPreview.Size = new Size(600, 292);
+            _picPreview.BorderStyle = BorderStyle.FixedSingle;
+            _picPreview.BackColor = Color.Black;
+            _picPreview.SizeMode = PictureBoxSizeMode.Zoom;
+            g.Controls.Add(_picPreview);
+
+            // 右侧：区间列表（5 列）+ 列表下方 添加/删除/清空 按钮
+            _lvRanges = new ListView();
+            _lvRanges.Location = new Point(628, 24);
+            _lvRanges.Size = new Size(542, 244);
+            _lvRanges.View = View.Details;
+            _lvRanges.FullRowSelect = true;
+            _lvRanges.MultiSelect = true;
+            _lvRanges.HideSelection = false;
+            _lvRanges.GridLines = true;
+            _lvRanges.ShowItemToolTips = true;
+            _lvRanges.Columns.Add("序号", 50);
+            _lvRanges.Columns.Add("开始", 118);
+            _lvRanges.Columns.Add("结束", 118);
+            _lvRanges.Columns.Add("时长", 104);
+            _lvRanges.Columns.Add("状态", 120);
+            _lvRanges.SelectedIndexChanged += delegate
+            {
+                if (_uiLoading) return;
+                if (_lvRanges.SelectedIndices.Count == 0) return;
+                int idx = _lvRanges.SelectedIndices[0];
+                if (idx < 0 || idx >= _ranges.Count) return;
+                TrimRange r = _ranges[idx];
+                _uiLoading = true;
+                try
+                {
+                    _txtStart.Text = TrimPlanner.FormatTime(r.StartSeconds);
+                    _txtEnd.Text = TrimPlanner.FormatTime(r.EndSeconds);
+                    _txtDur.Text = TrimPlanner.FormatTime(r.Duration);
+                }
+                finally { _uiLoading = false; }
+                _lblTimeErr.Text = "";
+                RefreshBoundaryPreviews();
+                UpdateTrackOverlay();
+            };
+            g.Controls.Add(_lvRanges);
+
+            _btnAddRange = MakeButton("添加区间", 628, 276, 108, 32, g);
+            _btnAddRange.Click += delegate { OnAddRange(); };
+            _btnDelRange = MakeButton("删除选中", 742, 276, 108, 32, g);
+            _btnDelRange.Click += delegate { OnDeleteSelectedRange(); };
+            _btnClearRanges = MakeButton("清空区间", 856, 276, 108, 32, g);
+            _btnClearRanges.Click += delegate { OnClearRanges(); };
+
+            _track = new TrimTrackBar();
+            _track.Location = new Point(14, 318);
+            _track.Size = new Size(1156, 30);
+            _track.Minimum = 0;
+            _track.Maximum = 1000;
+            _track.ValueChanged += delegate
+            {
+                if (_uiLoading) return;
+                SetCurrentTime(ValueToTime(_track.Value), false);
+            };
+            _track.DragEnded += delegate
+            {
+                if (_uiLoading) return;
+                SetCurrentTime(ValueToTime(_track.Value), true);
+            };
+            g.Controls.Add(_track);
+
+            // ---- 主预览区下方：起点/终点设置区 ----
+            _lblTime = MakeLabel("00:00:00.000 / 00:00:00.000", 14, 352, 320, 28, g);
+            _lblTime.Font = _timeFont;
+            _lblTime.ForeColor = Color.FromArgb(0x22, 0x22, 0x22);
+
+            _btnSetStart = MakeButton("设为起点", 14, 380, 94, 30, g);
+            _btnSetStart.Click += delegate { OnSetStartOrEnd(true); };
+            _btnSetEnd = MakeButton("设为终点", 112, 380, 94, 30, g);
+            _btnSetEnd.Click += delegate { OnSetStartOrEnd(false); };
+            _btnPrevFrame = MakeButton("上一帧", 210, 380, 70, 30, g);
+            _btnPrevFrame.Click += delegate { OnStepFrame(-1); };
+            _btnNextFrame = MakeButton("下一帧", 284, 380, 70, 30, g);
+            _btnNextFrame.Click += delegate { OnStepFrame(1); };
+
+            _lblKeyInfo = MakeLabel("", 14, 420, 730, 62, g);
+            _lblKeyInfo.ForeColor = Color.FromArgb(0x33, 0x33, 0x33);
+            _lblKeyInfo.UseMnemonic = false;
+
+            _picStartPrev = new PictureBox();
+            _picStartPrev.Location = new Point(762, 352);
+            _picStartPrev.Size = new Size(200, 114);
+            _picStartPrev.BorderStyle = BorderStyle.None;
+            _picStartPrev.BackColor = Color.FromArgb(0xF0, 0xF0, 0xF0);
+            _picStartPrev.SizeMode = PictureBoxSizeMode.Zoom;
+            _picStartPrev.Paint += delegate(object s, PaintEventArgs pe)
+            {
+                using (var pen = new Pen(Color.FromArgb(0xC8, 0xC8, 0xC8)))
+                    pe.Graphics.DrawRectangle(pen, 0, 0, _picStartPrev.Width - 1, _picStartPrev.Height - 1);
+            };
+            g.Controls.Add(_picStartPrev);
+            _lblStartCap = MakeLabel("开始关键帧：--", 762, 468, 200, 20, g);
+            _lblStartCap.ForeColor = Color.FromArgb(0x55, 0x55, 0x55);
+
+            _picEndPrev = new PictureBox();
+            _picEndPrev.Location = new Point(970, 352);
+            _picEndPrev.Size = new Size(200, 114);
+            _picEndPrev.BorderStyle = BorderStyle.None;
+            _picEndPrev.BackColor = Color.FromArgb(0xF0, 0xF0, 0xF0);
+            _picEndPrev.SizeMode = PictureBoxSizeMode.Zoom;
+            _picEndPrev.Paint += delegate(object s, PaintEventArgs pe)
+            {
+                using (var pen = new Pen(Color.FromArgb(0xC8, 0xC8, 0xC8)))
+                    pe.Graphics.DrawRectangle(pen, 0, 0, _picEndPrev.Width - 1, _picEndPrev.Height - 1);
+            };
+            g.Controls.Add(_picEndPrev);
+            _lblEndCap = MakeLabel("结束关键帧：--", 970, 468, 200, 20, g);
+            _lblEndCap.ForeColor = Color.FromArgb(0x55, 0x55, 0x55);
+
+        }
+
+        private void BuildRangeGroup()
+        {
+            // 截取区间：开始/结束/时长输入（带 −/+ 微调）+ 步长 + 模式选择 + 模式说明
+            var g = MakeGroup("截取区间", 8, 614, 1184, 128);
+
+            MakeLabel("开始：", 14, 26, 38, 24, g);
+            _txtStart = MakeText(54, 22, 120, 28, g);
+            _txtStart.Leave += delegate { OnTimeBoxLeave(0); };
+            _btnStartMinus = MakeButton("−", 180, 22, 30, 28, g);
+            _btnStartMinus.Click += delegate { OnNudge(true, -1); };
+            _btnStartPlus = MakeButton("+", 212, 22, 30, 28, g);
+            _btnStartPlus.Click += delegate { OnNudge(true, 1); };
+
+            MakeLabel("结束：", 250, 26, 38, 24, g);
+            _txtEnd = MakeText(290, 22, 120, 28, g);
+            _txtEnd.Leave += delegate { OnTimeBoxLeave(1); };
+            _btnEndMinus = MakeButton("−", 416, 22, 30, 28, g);
+            _btnEndMinus.Click += delegate { OnNudge(false, -1); };
+            _btnEndPlus = MakeButton("+", 448, 22, 30, 28, g);
+            _btnEndPlus.Click += delegate { OnNudge(false, 1); };
+
+            MakeLabel("时长：", 486, 26, 38, 24, g);
+            _txtDur = MakeText(526, 22, 120, 28, g);
+            _txtDur.Leave += delegate { OnTimeBoxLeave(2); };
+
+            MakeLabel("步长：", 662, 26, 38, 24, g);
+            _cmbStep = new ComboBox();
+            _cmbStep.DropDownStyle = ComboBoxStyle.DropDownList;
+            _cmbStep.Location = new Point(702, 23);
+            _cmbStep.Size = new Size(80, 28);
+            _cmbStep.Items.Add("0.01s");
+            _cmbStep.Items.Add("0.05s");
+            _cmbStep.Items.Add("0.1s");
+            _cmbStep.Items.Add("1s");
+            _cmbStep.Items.Add("2s");
+            _cmbStep.Items.Add("5s");
+            _cmbStep.SelectedIndex = 2;
+            g.Controls.Add(_cmbStep);
+
+            _lblTimeErr = MakeLabel("", 800, 26, 370, 24, g);
+            _lblTimeErr.ForeColor = Color.FromArgb(0xC0, 0x30, 0x30);
+            _lblTimeErr.UseMnemonic = false;
+            _lblTimeErr.AutoEllipsis = true;
+
+            _rbCopy = new RadioButton();
+            _rbCopy.Text = "无损复制（保持源容器）";
+            _rbCopy.Location = new Point(14, 58);
+            _rbCopy.Size = new Size(220, 26);
+            _rbCopy.Checked = true;
+            _rbCopy.CheckedChanged += delegate { if (_rbCopy.Checked) UpdateModeUi(); };
+            g.Controls.Add(_rbCopy);
+
+            _rbExact = new RadioButton();
+            _rbExact.Text = "精确重编码（交接视频重编码窗口）";
+            _rbExact.Location = new Point(246, 58);
+            _rbExact.Size = new Size(300, 26);
+            _rbExact.CheckedChanged += delegate { if (_rbExact.Checked) UpdateModeUi(); };
+            g.Controls.Add(_rbExact);
+
+            // 模式说明：紧随模式单选，只说明当前所选模式
+            _lblHint = MakeLabel("", 14, 90, 1156, 22, g);
+            _lblHint.ForeColor = Color.FromArgb(0x77, 0x77, 0x77);
+            _lblHint.UseMnemonic = false;
+        }
+
+        private void BuildWorkGroup()
+        {
+            var g = MakeGroup("执行", 8, 748, 1184, 192);
+
+            _btnRun = MakeButton("开始无损截取", 14, 20, 150, 36, g);
+            _btnRun.Click += delegate { OnRun(); };
+            _btnStop = MakeButton("停止", 176, 20, 110, 36, g);
+            _btnStop.Click += delegate { OnStop(); };
+            _btnStop.Enabled = false;
+
+            MakeLabel("并发数：", 304, 26, 54, 24, g);
+            _cmbConcurrency = new ComboBox();
+            _cmbConcurrency.DropDownStyle = ComboBoxStyle.DropDownList;
+            _cmbConcurrency.Location = new Point(360, 22);
+            _cmbConcurrency.Size = new Size(60, 28);
+            for (int i = 1; i <= 5; i++) _cmbConcurrency.Items.Add(i.ToString(CultureInfo.InvariantCulture));
+            _cmbConcurrency.SelectedIndex = 1;
+            _cmbConcurrency.SelectedIndexChanged += delegate
+            {
+                if (_cmbConcurrency.SelectedIndex < 0) return;
+                _concurrency = _cmbConcurrency.SelectedIndex + 1;
+                if (_running) _runConcurrency = _concurrency;
+            };
+            g.Controls.Add(_cmbConcurrency);
+
+            _pgTotal = new ProgressBar();
+            _pgTotal.Location = new Point(440, 24);
+            _pgTotal.Size = new Size(730, 24);
+            _pgTotal.Minimum = 0;
+            _pgTotal.Maximum = 100;
+            g.Controls.Add(_pgTotal);
+
+            _lblStatus = MakeLabel("", 14, 62, 1156, 22, g);
+            _lblStatus.ForeColor = Color.FromArgb(0x55, 0x55, 0x55);
+            _lblStatus.UseMnemonic = false;
+
+            _txtLog = new RichTextBox();
+            _txtLog.Location = new Point(14, 88);
+            _txtLog.Size = new Size(1156, 82);
+            _txtLog.ReadOnly = true;
+            _txtLog.BackColor = Color.White;
+            _txtLog.BorderStyle = BorderStyle.FixedSingle;
+            _txtLog.WordWrap = false;
+            _txtLog.Font = _monoFont;
+            g.Controls.Add(_txtLog);
+        }
+
+        // ======================= 源文件 / 媒体信息 / 关键帧 =======================
+
+        private void OnPickSource()
+        {
+            if (_running) { MessageBox.Show(this, "正在截取中，请先停止。", AppConfig.TrimFeatureName); return; }
+            if (_ranges.Count > 0)
+            {
+                if (MessageBox.Show(this, "更换源文件将清空当前 " + _ranges.Count.ToString(CultureInfo.InvariantCulture)
+                    + " 个截取区间，确定继续吗？", AppConfig.TrimFeatureName,
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+            }
+            using (var dlg = new OpenFileDialog())
+            {
+                dlg.Title = "选择要截取的视频文件";
+                dlg.Multiselect = false;
+                dlg.CheckFileExists = true;
+                var exts = new List<string>();
+                var filterParts = new List<string>();
+                for (int i = 0; i < AppConfig.VideoExt.Length; i++) exts.Add("*" + AppConfig.VideoExt[i]);
+                filterParts.Add("所有支持的视频|" + string.Join(";", exts.ToArray()));
+                for (int i = 0; i < AppConfig.VideoExt.Length; i++)
+                {
+                    string e = AppConfig.VideoExt[i];
+                    filterParts.Add(e.TrimStart('.').ToUpperInvariant() + " 视频 (*" + e + ")|*" + e);
+                }
+                filterParts.Add("所有文件|*.*");
+                dlg.Filter = string.Join("|", filterParts.ToArray());
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                LoadSource(dlg.FileName, true);
+            }
+        }
+
+        private void LoadSource(string path, bool resetRanges)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+            if (string.IsNullOrEmpty(_ffmpeg) || !File.Exists(_ffmpeg))
+            {
+                _ffmpeg = FfmpegManager.Find();
+                if (string.IsNullOrEmpty(_ffmpeg))
+                {
+                    MessageBox.Show(this, "FFmpeg 尚未就绪，无法读取媒体信息。", AppConfig.TrimFeatureName);
+                    return;
+                }
+            }
+            _sourcePath = path;
+            _txtSource.Text = path;
+            _mediaInfo = null;
+            _duration = 0;
+            _keyframes = null;
+            _keyframesLoaded = false;
+            _currentTime = 0;
+            if (resetRanges)
+            {
+                _ranges.Clear();
+                _rangeStatus.Clear();
+                RefreshRangeList();
+            }
+            _uiLoading = true;
+            try
+            {
+                _track.Value = 0;
+                _txtStart.Text = "";
+                _txtEnd.Text = "";
+                _txtDur.Text = "";
+            }
+            finally { _uiLoading = false; }
+            _lblTimeErr.Text = "";
+            _lblTime.Text = "00:00:00.000 / 00:00:00.000";
+            _lblKeyInfo.Text = "";
+            _lblMedia.Text = "正在读取媒体信息…";
+            _lblMedia.ForeColor = Color.FromArgb(0x1F, 0x4E, 0x79);
+            ClearPicture(_picPreview);
+            ClearPicture(_picStartPrev);
+            ClearPicture(_picEndPrev);
+            _lblStartCap.Text = "开始关键帧：--";
+            _lblEndCap.Text = "结束关键帧：--";
+            _startSeq++; _endSeq++; _mainSeq++;
+            _lastStartPreviewT = -1;
+            _lastEndPreviewT = -1;
+
+            string src = path;
+            var th = new Thread(delegate()
+            {
+                MediaInfo info = null;
+                try { info = MediaProbe.Probe(_ffmpeg, src); }
+                catch { info = null; }
+                Ui(delegate { OnSourceProbed(src, info); });
+            });
+            th.IsBackground = true;
+            th.Start();
+        }
+
+        private void OnSourceProbed(string src, MediaInfo info)
+        {
+            if (_formClosing || IsDisposed || Disposing) return;
+            if (!string.Equals(src, _sourcePath, StringComparison.OrdinalIgnoreCase)) return;
+            if (info == null || !info.Probed)
+            {
+                _lblMedia.Text = "无法读取媒体信息（文件可能损坏或 FFmpeg 不可用）";
+                _lblMedia.ForeColor = Color.FromArgb(0xC0, 0x30, 0x30);
+                SetStatus("无法读取媒体信息，无法截取", Color.FromArgb(0xC0, 0x30, 0x30));
+                return;
+            }
+            _mediaInfo = info;
+            _duration = info.DurationSeconds > 0 ? info.DurationSeconds : 0;
+            _lblMedia.ForeColor = Color.FromArgb(0x55, 0x55, 0x55);
+            _lblMedia.Text = BuildMediaSummary(info);
+            _uiLoading = true;
+            try { _track.Value = 0; }
+            finally { _uiLoading = false; }
+            _txtStart.Text = TrimPlanner.FormatTime(0);
+            if (_duration > 0) _txtEnd.Text = TrimPlanner.FormatTime(_duration);
+            _txtDur.Text = _duration > 0 ? TrimPlanner.FormatTime(_duration) : "";
+            _lblTimeErr.Text = "";
+            SetCurrentTime(0, true);
+            StartKeyframeLoad(src);
+            RefreshBoundaryPreviews();
+            UpdateTrackOverlay();
+            SetStatus("已载入：" + Path.GetFileName(src) + "（时长 " + TrimPlanner.FormatTime(_duration) + "）",
+                Color.FromArgb(0x1F, 0x6F, 0x3F));
+            UpdateRunButtons();
+        }
+
+        private static string BuildMediaSummary(MediaInfo m)
+        {
+            var parts = new List<string>();
+            parts.Add("时长 " + TrimPlanner.FormatTime(m.DurationSeconds));
+            if (m.Width > 0 && m.Height > 0) parts.Add(m.Width.ToString(CultureInfo.InvariantCulture) + "×" + m.Height.ToString(CultureInfo.InvariantCulture));
+            if (m.Fps > 0) parts.Add(m.Fps.ToString("0.###", CultureInfo.InvariantCulture) + " fps");
+            if (!string.IsNullOrEmpty(m.VideoCodec)) parts.Add(m.VideoCodec);
+            if (!string.IsNullOrEmpty(m.FormatLongName)) parts.Add(m.FormatLongName);
+            if (m.SizeBytes > 0) parts.Add((m.SizeBytes / 1048576.0).ToString("0.0", CultureInfo.InvariantCulture) + " MB");
+            return string.Join(" · ", parts.ToArray());
+        }
+
+        private void StartKeyframeLoad(string src)
+        {
+            string ffprobe = "";
+            try { ffprobe = Path.Combine(Path.GetDirectoryName(_ffmpeg), "ffprobe.exe"); }
+            catch { }
+            if (string.IsNullOrEmpty(ffprobe) || !File.Exists(ffprobe))
+            {
+                _keyframesLoaded = true;
+                _keyframes = null;
+                UpdateKeyInfo();
+                return;
+            }
+            var th = new Thread(delegate()
+            {
+                string text = "";
+                bool ok = false;
+                try
+                {
+                    var args = new List<string>();
+                    args.Add("-v"); args.Add("error");
+                    args.Add("-select_streams"); args.Add("v:0");
+                    args.Add("-skip_frame"); args.Add("nokey");
+                    args.Add("-show_entries"); args.Add("frame=pts_time");
+                    args.Add("-of"); args.Add("csv=p=0");
+                    args.Add(src);
+                    int exit;
+                    text = RunProcessCapture(ffprobe, FixEngine.ArgString(args), 30000, out exit);
+                    ok = exit == 0;
+                }
+                catch { ok = false; }
+                List<double> keys = ok ? TrimPlanner.ParseKeyframes(text) : null;
+                Ui(delegate { OnKeyframesLoaded(src, keys); });
+            });
+            th.IsBackground = true;
+            th.Start();
+        }
+
+        private void OnKeyframesLoaded(string src, List<double> keys)
+        {
+            if (_formClosing || IsDisposed || Disposing) return;
+            if (!string.Equals(src, _sourcePath, StringComparison.OrdinalIgnoreCase)) return;
+            _keyframes = (keys != null && keys.Count > 0) ? keys : null;
+            _keyframesLoaded = true;
+            UpdateKeyInfo();
+            RefreshRangeList();
+            _lastStartPreviewT = -1;
+            _lastEndPreviewT = -1;
+            RefreshBoundaryPreviews();
+        }
+
+        private static string RunProcessCapture(string exe, string args, int timeoutMs, out int exitCode)
+        {
+            exitCode = -1;
+            // 注意：必须异步读 stdout/stderr（同步 ReadToEnd 与 stderr 管道约 4KB 缓冲区互相等待会死锁）
+            var psi = new ProcessStartInfo();
+            psi.FileName = exe;
+            psi.Arguments = args;
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            psi.StandardOutputEncoding = Encoding.UTF8;
+            psi.StandardErrorEncoding = Encoding.UTF8;
+            var outBuf = new StringBuilder();
+            var errBuf = new StringBuilder();
+            var gate = new object();
+            using (var p = new Process())
+            {
+                p.StartInfo = psi;
+                p.OutputDataReceived += delegate(object s, DataReceivedEventArgs e)
+                {
+                    if (e.Data == null) return;
+                    lock (gate) { outBuf.Append(e.Data).Append('\n'); }
+                };
+                p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e)
+                {
+                    if (e.Data == null) return;
+                    lock (gate) { errBuf.Append(e.Data).Append('\n'); }
+                };
+                try
+                {
+                    p.Start();
+                    p.BeginOutputReadLine();
+                    p.BeginErrorReadLine();
+                    if (!p.WaitForExit(timeoutMs))
+                    {
+                        try { p.Kill(); } catch { }
+                        exitCode = -2;
+                    }
+                    else
+                    {
+                        try { exitCode = p.ExitCode; } catch { exitCode = -1; }
+                    }
+                    try { p.WaitForExit(); } catch { }
+                }
+                catch
+                {
+                    exitCode = -1;
+                }
+                lock (gate) { return outBuf.ToString(); }
+            }
+        }
+
+        // ======================= 预览与定位 =======================
+
+        private double ValueToTime(int v)
+        {
+            if (_duration <= 0) return 0;
+            if (v <= 0) return 0;
+            if (v >= 1000) return _duration;
+            return _duration * v / 1000.0;
+        }
+
+        private int TimeToValue(double t)
+        {
+            if (_duration <= 0) return 0;
+            if (t <= 0) return 0;
+            if (t >= _duration) return 1000;
+            int v = (int)Math.Round(t / _duration * 1000.0);
+            if (v < 0) v = 0;
+            if (v > 1000) v = 1000;
+            return v;
+        }
+
+        private void SetCurrentTime(double t, bool requestPreview)
+        {
+            if (_duration > 0)
+            {
+                if (t < 0) t = 0;
+                if (t > _duration) t = _duration;
+            }
+            else t = 0;
+            _currentTime = t;
+            _lblTime.Text = TrimPlanner.FormatTime(t) + " / " + TrimPlanner.FormatTime(_duration);
+            UpdateKeyInfo();
+            if (requestPreview) RequestMainPreview(t);
+        }
+
+        private void UpdateKeyInfo()
+        {
+            if (_duration <= 0)
+            {
+                _lblKeyInfo.Text = "";
+                return;
+            }
+            if (!_keyframesLoaded)
+            {
+                _lblKeyInfo.Text = "当前：" + TrimPlanner.FormatTime(_currentTime) + "\r\n关键帧信息读取中…";
+                return;
+            }
+            if (_keyframes == null || _keyframes.Count == 0)
+            {
+                _lblKeyInfo.Text = "当前：" + TrimPlanner.FormatTime(_currentTime)
+                    + "\r\n关键帧信息不可用（缺少 ffprobe 或读取失败）";
+                return;
+            }
+            KeyframeInfo k = TrimPlanner.FindNearestKeyframes(_keyframes, _currentTime);
+            string prev = k.HasPrev
+                ? TrimPlanner.FormatTime(k.Prev) + "（" + Signed(k.Prev - _currentTime) + " 秒）"
+                : "无";
+            string next = k.HasNext
+                ? TrimPlanner.FormatTime(k.Next) + "（" + Signed(k.Next - _currentTime) + " 秒）"
+                : "无";
+            _lblKeyInfo.Text = "当前：" + TrimPlanner.FormatTime(_currentTime)
+                + "\r\n前关键帧：" + prev
+                + "\r\n后关键帧：" + next;
+        }
+
+        private static string Signed(double v)
+        {
+            string s = Math.Abs(v).ToString("0.###", CultureInfo.InvariantCulture);
+            if (v > 0.0005) return "+" + s;
+            if (v < -0.0005) return "-" + s;
+            return "0";
+        }
+
+        private double StepSeconds()
+        {
+            if (_cmbStep == null || _cmbStep.SelectedIndex < 0) return 0.1;
+            int i = _cmbStep.SelectedIndex;
+            if (i == 0) return 0.01;
+            if (i == 1) return 0.05;
+            if (i == 2) return 0.1;
+            if (i == 3) return 1.0;
+            if (i == 4) return 2.0;
+            return 5.0;
+        }
+
+        /// <summary>
+        /// 开始/结束时间按步长微调：进度条、主预览、当前时间与前后关键帧同步到新时间点；
+        /// 右侧开始/结束关键帧预览不随微调变化（只有「设为起点/终点」才更新）。
+        /// </summary>
+        private void OnNudge(bool isStart, int dir)
+        {
+            if (_duration <= 0 || _running) return;
+            TextBox box = isStart ? _txtStart : _txtEnd;
+            double t;
+            if (!TrimPlanner.TryParseTime(box.Text, out t)) t = 0;
+            t += dir * StepSeconds();
+            if (t < 0) t = 0;
+            if (t > _duration) t = _duration;
+            t = Math.Round(t, 3);
+            _uiLoading = true;
+            try { box.Text = TrimPlanner.FormatTime(t); }
+            finally { _uiLoading = false; }
+            SyncTimeBoxes(isStart ? 0 : 1, false);
+            MovePreviewTo(t);
+        }
+
+        /// <summary>把进度条、主预览、当前时间与前后关键帧定位到时间点 t（不改变开始/结束关键帧预览）。</summary>
+        private void MovePreviewTo(double t)
+        {
+            if (_duration > 0)
+            {
+                if (t < 0) t = 0;
+                if (t > _duration) t = _duration;
+            }
+            else t = 0;
+            _uiLoading = true;
+            try { _track.Value = TimeToValue(t); }
+            finally { _uiLoading = false; }
+            SetCurrentTime(t, true);
+            UpdateTrackOverlay();
+        }
+
+        /// <summary>按源帧率步进一帧并显示精确帧（当前时间、进度条、主预览同步）。</summary>
+        private void OnStepFrame(int delta)
+        {
+            if (_duration <= 0) return;
+            double fps = (_mediaInfo != null && _mediaInfo.Fps > 0) ? _mediaInfo.Fps : 25.0;
+            double step = 1.0 / fps;
+            double t = _currentTime + delta * step;
+            if (t < 0) t = 0;
+            if (t > _duration) t = _duration;
+            t = Math.Round(t, 3);
+            MovePreviewTo(t);
+        }
+
+        /// <summary>把已添加区间色带与当前开始/结束标记刷新到进度条上。</summary>
+        private void UpdateTrackOverlay()
+        {
+            if (_track == null) return;
+            double s, e;
+            bool okS = TrimPlanner.TryParseTime(_txtStart.Text, out s);
+            bool okE = TrimPlanner.TryParseTime(_txtEnd.Text, out e);
+            _track.SetOverlay(_ranges, _duration, okS ? s : -1, okE ? e : -1);
+        }
+
+        /// <summary>开始/结束预览图取关键帧：优先 ≤ 时间点的前关键帧，没有则取后关键帧；无关键帧信息时取该时间点画面。</summary>
+        private void RefreshBoundaryPreviews()
+        {
+            RefreshBoundaryPreview(true);
+            RefreshBoundaryPreview(false);
+        }
+
+
+        private void RefreshBoundaryPreview(bool isStart)
+        {
+            if (string.IsNullOrEmpty(_sourcePath) || _duration <= 0) return;
+            TextBox box = isStart ? _txtStart : _txtEnd;
+            PictureBox pic = isStart ? _picStartPrev : _picEndPrev;
+            Label cap = isStart ? _lblStartCap : _lblEndCap;
+            double t;
+            if (!TrimPlanner.TryParseTime(box.Text, out t))
+            {
+                cap.Text = (isStart ? "开始关键帧：" : "结束关键帧：") + "--";
+                ClearPicture(pic);
+                return;
+            }
+            if (t < 0) t = 0;
+            if (t > _duration) t = _duration;
+            double shot = t;
+            string text;
+            if (_keyframesLoaded && _keyframes != null && _keyframes.Count > 0)
+            {
+                KeyframeInfo k = TrimPlanner.FindNearestKeyframes(_keyframes, t);
+                if (isStart)
+                {
+                    if (k.HasPrev) shot = k.Prev;
+                    else if (k.HasNext) shot = k.Next;
+                }
+                else
+                {
+                    if (k.HasNext) shot = k.Next;
+                    else if (k.HasPrev) shot = k.Prev;
+                }
+                text = (isStart ? "开始关键帧：" : "结束关键帧：") + TrimPlanner.FormatTime(shot);
+            }
+            else
+            {
+                // 关键帧信息尚未读取完成（或不可用）：先清空，等读取完成后按关键帧刷新
+                cap.Text = (isStart ? "开始关键帧：" : "结束关键帧：") + (_keyframesLoaded ? "不可用" : "读取中…");
+                if (_keyframesLoaded)
+                {
+                    double lastT0 = isStart ? _lastStartPreviewT : _lastEndPreviewT;
+                    if (Math.Abs(lastT0 - t) < 0.0005 && pic.Image != null) return;
+                    if (isStart) _lastStartPreviewT = t; else _lastEndPreviewT = t;
+                    int seq0 = isStart ? ++_startSeq : ++_endSeq;
+                    string src0 = _sourcePath;
+                    RequestFrame(src0, t, 198, isStart ? "s" : "e", seq0, delegate(byte[] bytes)
+                    {
+                        if (isStart) { if (seq0 != _startSeq) return; } else { if (seq0 != _endSeq) return; }
+                        LoadPicture(pic, bytes);
+                    });
+                }
+                else ClearPicture(pic);
+                return;
+            }
+            cap.Text = text;
+            double lastT = isStart ? _lastStartPreviewT : _lastEndPreviewT;
+            if (Math.Abs(lastT - shot) < 0.0005 && pic.Image != null)
+            {
+                // 同一关键帧已显示，无需重复抽帧
+                return;
+            }
+            if (isStart) _lastStartPreviewT = shot; else _lastEndPreviewT = shot;
+            int seq = isStart ? ++_startSeq : ++_endSeq;
+            string src = _sourcePath;
+            RequestFrame(src, shot, 198, isStart ? "s" : "e", seq, delegate(byte[] bytes)
+            {
+                if (isStart) { if (seq != _startSeq) return; } else { if (seq != _endSeq) return; }
+                LoadPicture(pic, bytes);
+            });
+        }
+
+        private void RequestMainPreview(double t)
+        {
+            if (string.IsNullOrEmpty(_sourcePath) || _duration <= 0) return;
+            int seq = ++_mainSeq;
+            string src = _sourcePath;
+            RequestFrame(src, t, 600, "m", seq, delegate(byte[] bytes)
+            {
+                if (seq != _mainSeq) return;
+                LoadPicture(_picPreview, bytes);
+            });
+        }
+
+        /// <summary>
+        /// 后台抽一帧到内存（ffmpeg -f image2pipe -c:v mjpeg - 输出到 stdout，不写任何文件），
+        /// 完成后在 UI 线程回调（回调内自行检查序号是否过期）。
+        /// </summary>
+        private void RequestFrame(string src, double t, int width, string tag, int seq, Action<byte[]> onDone)
+        {
+            string ff = _ffmpeg;
+            if (string.IsNullOrEmpty(ff) || !File.Exists(ff)) return;
+            var th = new Thread(delegate()
+            {
+                byte[] bytes = null;
+                try
+                {
+                    var args = new List<string>();
+                    args.Add("-hide_banner");
+                    args.Add("-nostdin");
+                    args.Add("-loglevel"); args.Add("error");
+                    args.Add("-y");
+                    args.Add("-ss"); args.Add(TrimPlanner.SecondsArg(t));
+                    args.Add("-i"); args.Add(src);
+                    args.Add("-frames:v"); args.Add("1");
+                    args.Add("-vf"); args.Add("scale=" + width.ToString(CultureInfo.InvariantCulture) + ":-2");
+                    args.Add("-q:v"); args.Add("3");
+                    args.Add("-f"); args.Add("image2pipe");
+                    args.Add("-c:v"); args.Add("mjpeg");
+                    args.Add("-");
+                    bytes = CaptureFrameToMemory(ff, args, 20000);
+                }
+                catch { bytes = null; }
+                Ui(delegate
+                {
+                    if (_formClosing || IsDisposed || Disposing) return;
+                    if (bytes == null || bytes.Length == 0) return;
+                    onDone(bytes);
+                });
+            });
+            th.IsBackground = true;
+            th.Start();
+        }
+
+        /// <summary>
+        /// 运行 ffmpeg 把一帧 JPEG 输出到 stdout 并读入内存；不写磁盘、不生成临时文件。
+        /// stdout/stderr 均异步读取，避免管道缓冲区满导致死锁；超时或失败返回 null。
+        /// </summary>
+        private static byte[] CaptureFrameToMemory(string ffmpegExe, List<string> args, int timeoutMs)
+        {
+            var psi = new ProcessStartInfo();
+            psi.FileName = ffmpegExe;
+            psi.Arguments = FixEngine.ArgString(args);
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            psi.RedirectStandardInput = false;
+            var outMs = new MemoryStream();
+            var gate = new object();
+            using (var p = new Process())
+            {
+                p.StartInfo = psi;
+                p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e) { /* 丢弃 stderr，避免管道阻塞 */ };
+                try
+                {
+                    p.Start();
+                    p.BeginErrorReadLine();
+                    // stdout 二进制：单独线程读取到内存流
+                    Thread reader = new Thread(delegate()
+                    {
+                        try
+                        {
+                            byte[] buf = new byte[16384];
+                            Stream st = p.StandardOutput.BaseStream;
+                            int n;
+                            while ((n = st.Read(buf, 0, buf.Length)) > 0)
+                            {
+                                lock (gate) { outMs.Write(buf, 0, n); }
+                            }
+                        }
+                        catch { }
+                    });
+                    reader.IsBackground = true;
+                    reader.Start();
+                    bool exited = p.WaitForExit(timeoutMs);
+                    if (!exited)
+                    {
+                        try { p.Kill(); } catch { }
+                        try { p.WaitForExit(3000); } catch { }
+                    }
+                    try { reader.Join(3000); } catch { }
+                    int exit = -1;
+                    if (exited) { try { exit = p.ExitCode; } catch { exit = -1; } }
+                    lock (gate)
+                    {
+                        if (exit == 0 && outMs.Length > 0) return outMs.ToArray();
+                        return null;
+                    }
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+        }
+
+        private static void ClearPicture(PictureBox pic)
+        {
+            if (pic == null) return;
+            Image old = pic.Image;
+            pic.Image = null;
+            if (old != null) { try { old.Dispose(); } catch { } }
+        }
+
+        /// <summary>从内存字节载入图片（复制为独立位图后释放流，不占用任何文件）。</summary>
+        private void LoadPicture(PictureBox pic, byte[] bytes)
+        {
+            if (pic == null || bytes == null || bytes.Length == 0) return;
+            try
+            {
+                using (var ms = new MemoryStream(bytes))
+                using (var tmp = new Bitmap(ms))
+                {
+                    Image old = pic.Image;
+                    pic.Image = new Bitmap(tmp);
+                    if (old != null) { try { old.Dispose(); } catch { } }
+                }
+            }
+            catch { }
+        }
+
+        private void OnSetStartOrEnd(bool isStart)
+        {
+            if (_duration <= 0) return;
+            if (!_running && _lvRanges.SelectedIndices.Count > 0)
+            {
+                int idx = _lvRanges.SelectedIndices[0];
+                if (idx >= 0 && idx < _ranges.Count)
+                {
+                    TrimRange r = _ranges[idx];
+                    if (isStart)
+                    {
+                        if (_currentTime >= r.EndSeconds - 0.0005)
+                        {
+                            _lblTimeErr.Text = "起点必须早于该区间结束时间（" + TrimPlanner.FormatTime(r.EndSeconds) + "）";
+                            return;
+                        }
+                        r.StartSeconds = _currentTime;
+                    }
+                    else
+                    {
+                        if (_currentTime <= r.StartSeconds + 0.0005)
+                        {
+                            _lblTimeErr.Text = "终点必须晚于该区间开始时间（" + TrimPlanner.FormatTime(r.StartSeconds) + "）";
+                            return;
+                        }
+                        r.EndSeconds = _currentTime;
+                    }
+                    _lblTimeErr.Text = "";
+                    _uiLoading = true;
+                    try
+                    {
+                        _txtStart.Text = TrimPlanner.FormatTime(r.StartSeconds);
+                        _txtEnd.Text = TrimPlanner.FormatTime(r.EndSeconds);
+                        _txtDur.Text = TrimPlanner.FormatTime(r.Duration);
+                    }
+                    finally { _uiLoading = false; }
+                    SetRangeStatus(idx, "已修改");
+                    RefreshRangeList();
+                    RefreshBoundaryPreviews();
+                    return;
+                }
+            }
+            string text = TrimPlanner.FormatTime(_currentTime);
+            _uiLoading = true;
+            try
+            {
+                if (isStart) _txtStart.Text = text;
+                else _txtEnd.Text = text;
+            }
+            finally { _uiLoading = false; }
+            SyncTimeBoxes(isStart ? 0 : 1, true);
+        }
+
+
+        // ======================= 时间框联动 =======================
+
+        /// <summary>edited=0 改了开始，1 改了结束，2 改了时长；按另外两个值补全第三个并校验。</summary>
+        private void OnTimeBoxLeave(int edited)
+        {
+            if (_duration <= 0) return;
+            if (_running) return;
+            SyncTimeBoxes(edited);
+        }
+
+        private void SyncTimeBoxes(int edited, bool refreshBoundaryPreviews = true)
+        {
+            double start, end, dur;
+            bool okS = TrimPlanner.TryParseTime(_txtStart.Text, out start);
+            bool okE = TrimPlanner.TryParseTime(_txtEnd.Text, out end);
+            bool okD = TrimPlanner.TryParseTime(_txtDur.Text, out dur);
+            _uiLoading = true;
+            try
+            {
+                if (edited == 0)
+                {
+                    if (okS && okE)
+                    {
+                        double d = TrimPlanner.DurationFromStartEnd(start, end);
+                        _txtDur.Text = TrimPlanner.FormatTime(d);
+                        okD = true; dur = d;
+                    }
+                    else if (okS && okD)
+                    {
+                        end = TrimPlanner.EndFromStartDuration(start, dur);
+                        _txtEnd.Text = TrimPlanner.FormatTime(end);
+                        okE = true;
+                    }
+                }
+                else if (edited == 1)
+                {
+                    if (okS && okE)
+                    {
+                        double d = TrimPlanner.DurationFromStartEnd(start, end);
+                        _txtDur.Text = TrimPlanner.FormatTime(d);
+                        okD = true; dur = d;
+                    }
+                    else if (okE && okD)
+                    {
+                        start = end - dur;
+                        if (start < 0) start = 0;
+                        _txtStart.Text = TrimPlanner.FormatTime(start);
+                        okS = true;
+                    }
+                }
+                else
+                {
+                    if (okS && okD)
+                    {
+                        end = TrimPlanner.EndFromStartDuration(start, dur);
+                        _txtEnd.Text = TrimPlanner.FormatTime(end);
+                        okE = true;
+                    }
+                    else if (okE && okD)
+                    {
+                        start = end - dur;
+                        if (start < 0) start = 0;
+                        _txtStart.Text = TrimPlanner.FormatTime(start);
+                        okS = true;
+                    }
+                }
+            }
+            finally { _uiLoading = false; }
+
+            if (!okS) { _lblTimeErr.Text = "开始时间格式无效（如 00:01:05 或 65.5）"; if (refreshBoundaryPreviews) RefreshBoundaryPreviews(); UpdateTrackOverlay(); return; }
+            if (!okE) { _lblTimeErr.Text = "结束时间格式无效（如 00:01:10 或 70）"; if (refreshBoundaryPreviews) RefreshBoundaryPreviews(); UpdateTrackOverlay(); return; }
+            if (!okD) { _lblTimeErr.Text = "时长格式无效"; if (refreshBoundaryPreviews) RefreshBoundaryPreviews(); UpdateTrackOverlay(); return; }
+            if (!okS || !okE)
+            {
+                if (refreshBoundaryPreviews) RefreshBoundaryPreviews();
+                UpdateTrackOverlay();
+                return;
+            }
+            string err;
+            if (!TrimPlanner.ValidateRange(start, end, _duration, out err))
+            {
+                _lblTimeErr.Text = err;
+            }
+            else _lblTimeErr.Text = "";
+            if (refreshBoundaryPreviews) RefreshBoundaryPreviews();
+            UpdateTrackOverlay();
+        }
+
+        // ======================= 区间列表 =======================
+
+        private void OnAddRange()
+        {
+            if (_running) return;
+            if (string.IsNullOrEmpty(_sourcePath) || _duration <= 0)
+            {
+                MessageBox.Show(this, "请先选择源视频文件。", AppConfig.TrimFeatureName);
+                return;
+            }
+            SyncTimeBoxes(0);
+            double start, end;
+            if (!TrimPlanner.TryParseTime(_txtStart.Text, out start)
+                || !TrimPlanner.TryParseTime(_txtEnd.Text, out end))
+            {
+                MessageBox.Show(this, "开始/结束时间格式无效。", AppConfig.TrimFeatureName);
+                return;
+            }
+            string err;
+            if (!TrimPlanner.ValidateRange(start, end, _duration, out err))
+            {
+                _lblTimeErr.Text = err;
+                MessageBox.Show(this, err + "。", AppConfig.TrimFeatureName);
+                return;
+            }
+            var r = new TrimRange();
+            r.StartSeconds = start;
+            r.EndSeconds = end;
+            _ranges.Add(r);
+            _rangeStatus.Add("未开始");
+            _lblTimeErr.Text = "";
+            RefreshRangeList();
+            UpdateRunButtons();
+            AppendLogLine(Color.FromArgb(0x55, 0x55, 0x55),
+                "已添加区间 " + _ranges.Count.ToString(CultureInfo.InvariantCulture) + "："
+                + TrimPlanner.FormatTime(start) + " – " + TrimPlanner.FormatTime(end));
+        }
+
+        private void OnDeleteSelectedRange()
+        {
+            if (_running) return;
+            if (_lvRanges.SelectedIndices.Count == 0)
+            {
+                MessageBox.Show(this, "请先在列表中选中要删除的区间。", AppConfig.TrimFeatureName);
+                return;
+            }
+            var idxs = new List<int>();
+            for (int i = 0; i < _lvRanges.SelectedIndices.Count; i++) idxs.Add(_lvRanges.SelectedIndices[i]);
+            idxs.Sort();
+            for (int i = idxs.Count - 1; i >= 0; i--)
+            {
+                int idx = idxs[i];
+                if (idx >= 0 && idx < _ranges.Count)
+                {
+                    _ranges.RemoveAt(idx);
+                    _rangeStatus.RemoveAt(idx);
+                }
+            }
+            RefreshRangeList();
+            UpdateRunButtons();
+        }
+
+        private void OnClearRanges()
+        {
+            if (_running) return;
+            if (_ranges.Count == 0) return;
+            if (MessageBox.Show(this, "确定清空当前 " + _ranges.Count.ToString(CultureInfo.InvariantCulture)
+                + " 个截取区间吗？", AppConfig.TrimFeatureName,
+                MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+            _ranges.Clear();
+            _rangeStatus.Clear();
+            RefreshRangeList();
+            UpdateRunButtons();
+        }
+
+        /// <summary>无损复制的实际起点：≤ 开始时间的最近关键帧；无关键帧信息时即开始时间。</summary>
+        private double ActualCopyStart(double start)
+        {
+            if (_keyframes != null && _keyframes.Count > 0)
+            {
+                KeyframeInfo k = TrimPlanner.FindNearestKeyframes(_keyframes, start);
+                if (k.HasPrev) return k.Prev;
+            }
+            return start;
+        }
+
+        private string OutputNameFor(double start, double end)
+        {
+            string ext = "";
+            try { ext = Path.GetExtension(_sourcePath); } catch { }
+            if (string.IsNullOrEmpty(ext)) ext = ".mp4";
+            string p = TrimPlanner.DefaultTargetPath(_sourcePath, start, end, ext);
+            try { return Path.GetFileName(p); } catch { return p; }
+        }
+
+        private void RefreshRangeList()
+        {
+            if (_lvRanges == null) return;
+            var selected = new List<int>();
+            for (int i = 0; i < _lvRanges.SelectedIndices.Count; i++) selected.Add(_lvRanges.SelectedIndices[i]);
+            _uiLoading = true;
+            try
+            {
+                _lvRanges.BeginUpdate();
+                try
+                {
+                    _lvRanges.Items.Clear();
+                    for (int i = 0; i < _ranges.Count; i++)
+                    {
+                        TrimRange r = _ranges[i];
+                        var it = new ListViewItem((i + 1).ToString(CultureInfo.InvariantCulture));
+                        it.SubItems.Add(TrimPlanner.FormatTime(r.StartSeconds));
+                        it.SubItems.Add(TrimPlanner.FormatTime(r.EndSeconds));
+                        it.SubItems.Add(TrimPlanner.FormatTime(r.Duration));
+                        it.SubItems.Add(i < _rangeStatus.Count ? _rangeStatus[i] : "");
+                        double actual = ActualCopyStart(r.StartSeconds);
+                        string actualText = TrimPlanner.FormatTime(actual);
+                        double back = r.StartSeconds - actual;
+                        if (back > 0.001) actualText += "（早 " + back.ToString("0.###", CultureInfo.InvariantCulture) + "s）";
+                        it.ToolTipText = "开始 " + TrimPlanner.FormatTime(r.StartSeconds)
+                            + "　结束 " + TrimPlanner.FormatTime(r.EndSeconds)
+                            + "　时长 " + TrimPlanner.FormatTime(r.Duration)
+                            + "\r\n无损实际起点 " + actualText
+                            + "\r\n输出文件名 " + OutputNameFor(r.StartSeconds, r.EndSeconds);
+                        _lvRanges.Items.Add(it);
+                    }
+                }
+                finally { _lvRanges.EndUpdate(); }
+                for (int i = 0; i < selected.Count; i++)
+                {
+                    int idx = selected[i];
+                    if (idx >= 0 && idx < _lvRanges.Items.Count) _lvRanges.Items[idx].Selected = true;
+                }
+            }
+            finally { _uiLoading = false; }
+            UpdateTrackOverlay();
+        }
+
+        private void SetRangeStatus(int idx, string status)
+        {
+            if (idx < 0 || idx >= _ranges.Count) return;
+            while (_rangeStatus.Count <= idx) _rangeStatus.Add("");
+            _rangeStatus[idx] = status;
+            if (_lvRanges != null && idx < _lvRanges.Items.Count)
+            {
+                var it = _lvRanges.Items[idx];
+                if (it.SubItems.Count >= 5) it.SubItems[4].Text = status;
+            }
+        }
+
+        // ======================= 模式 / 按钮 =======================
+
+        private void UpdateModeUi()
+        {
+            bool copy = _rbCopy == null || _rbCopy.Checked;
+            if (_btnRun != null) _btnRun.Text = copy ? "开始无损截取" : "交接并打开重编码窗口";
+            if (_lblHint != null)
+            {
+                _lblHint.Text = copy
+                    ? "无损复制：不重新编码、保持源容器；开始回退到前关键帧（实际起点），结束按开始后时长截断；点击「开始无损截取」直接执行。"
+                    : "精确重编码：帧级精确；点击「交接并打开重编码窗口」把区间交给视频重编码窗口，按当前编码配置入队（不自动开始）。";
+            }
+            UpdateRunButtons();
+        }
+
+        private void UpdateRunButtons()
+        {
+            bool idle = !_running;
+            bool hasSrc = !string.IsNullOrEmpty(_sourcePath) && _duration > 0;
+            if (_btnPickSource != null) _btnPickSource.Enabled = idle;
+            if (_btnAddRange != null) _btnAddRange.Enabled = idle && hasSrc;
+            if (_btnDelRange != null) _btnDelRange.Enabled = idle && _ranges.Count > 0;
+            if (_btnClearRanges != null) _btnClearRanges.Enabled = idle && _ranges.Count > 0;
+            if (_btnRun != null) _btnRun.Enabled = idle && hasSrc && _ranges.Count > 0;
+            if (_btnStop != null) _btnStop.Enabled = _running;
+            if (_cmbConcurrency != null) _cmbConcurrency.Enabled = idle;
+            if (_rbCopy != null) _rbCopy.Enabled = idle;
+            if (_rbExact != null) _rbExact.Enabled = idle;
+            if (_btnSetStart != null) _btnSetStart.Enabled = hasSrc;
+            if (_btnSetEnd != null) _btnSetEnd.Enabled = hasSrc;
+            if (_btnPrevFrame != null) _btnPrevFrame.Enabled = hasSrc;
+            if (_btnNextFrame != null) _btnNextFrame.Enabled = hasSrc;
+            if (_btnStartMinus != null) _btnStartMinus.Enabled = hasSrc && idle;
+            if (_btnStartPlus != null) _btnStartPlus.Enabled = hasSrc && idle;
+            if (_btnEndMinus != null) _btnEndMinus.Enabled = hasSrc && idle;
+            if (_btnEndPlus != null) _btnEndPlus.Enabled = hasSrc && idle;
+            if (_cmbStep != null) _cmbStep.Enabled = idle;
+        }
+
+        private void SetStatus(string text, Color color)
+        {
+            if (_lblStatus == null) return;
+            _lblStatus.ForeColor = color;
+            _lblStatus.Text = text ?? "";
+        }
+
+        // ======================= 执行 =======================
+
+        private void OnRun()
+        {
+            if (_running) return;
+            if (string.IsNullOrEmpty(_sourcePath) || _duration <= 0)
+            {
+                MessageBox.Show(this, "请先选择源视频文件。", AppConfig.TrimFeatureName);
+                return;
+            }
+            if (_ranges.Count == 0)
+            {
+                MessageBox.Show(this, "请先添加至少一个截取区间。", AppConfig.TrimFeatureName);
+                return;
+            }
+            // 执行前重新校验全部区间
+            for (int i = 0; i < _ranges.Count; i++)
+            {
+                string err;
+                if (!TrimPlanner.ValidateRange(_ranges[i].StartSeconds, _ranges[i].EndSeconds, _duration, out err))
+                {
+                    MessageBox.Show(this, "第 " + (i + 1).ToString(CultureInfo.InvariantCulture) + " 个区间无效：" + err,
+                        AppConfig.TrimFeatureName);
+                    return;
+                }
+            }
+            if (_rbExact != null && _rbExact.Checked)
+            {
+                HandoffToEncode();
+                return;
+            }
+            StartCopyRun();
+        }
+
+        /// <summary>精确重编码：把区间交给视频重编码窗口（作为未开始任务入队，不自动开始）；本窗口隐藏，编码窗口关闭后回来。</summary>
+        private void HandoffToEncode()
+        {
+            var reqs = new List<TrimRequest>();
+            for (int i = 0; i < _ranges.Count; i++)
+            {
+                var r = new TrimRequest();
+                r.SourcePath = _sourcePath;
+                r.StartSeconds = _ranges[i].StartSeconds;
+                r.EndSeconds = _ranges[i].EndSeconds;
+                reqs.Add(r);
+            }
+            try
+            {
+                var f = new EncodeForm(reqs);
+                f.FormClosed += delegate
+                {
+                    if (!IsDisposed && !Disposing) Show();
+                };
+                Hide();
+                f.Show();
+                for (int i = 0; i < _ranges.Count; i++) SetRangeStatus(i, "已交接");
+                AppendLogLine(Color.FromArgb(0x1F, 0x6F, 0x3F),
+                    "已交接 " + reqs.Count.ToString(CultureInfo.InvariantCulture) + " 个区间到「视频重编码」窗口（未开始，请设置参数后开始编码）");
+                SetStatus("已交接 " + reqs.Count.ToString(CultureInfo.InvariantCulture) + " 个区间到视频重编码窗口",
+                    Color.FromArgb(0x1F, 0x6F, 0x3F));
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "打开视频重编码窗口失败：" + ex.Message, AppConfig.TrimFeatureName);
+            }
+        }
+
+        private void StartCopyRun()
+        {
+            string ff = _ffmpeg;
+            if (string.IsNullOrEmpty(ff) || !File.Exists(ff))
+            {
+                ff = FfmpegManager.Find();
+                if (string.IsNullOrEmpty(ff))
+                {
+                    MessageBox.Show(this, "FFmpeg 尚未就绪，无法截取。", AppConfig.TrimFeatureName);
+                    return;
+                }
+                _ffmpeg = ff;
+            }
+            string ext = "";
+            try { ext = Path.GetExtension(_sourcePath); } catch { }
+            if (string.IsNullOrEmpty(ext)) ext = ".mp4";
+            var reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var jobs = new List<TrimJob>();
+            for (int i = 0; i < _ranges.Count; i++)
+            {
+                TrimRange r = _ranges[i];
+                var j = new TrimJob();
+                j.Index = i;
+                j.Range = r;
+                j.Source = _sourcePath;
+                j.ActualStart = ActualCopyStart(r.StartSeconds);
+                j.Target = TrimPlanner.ResolveTarget(
+                    TrimPlanner.DefaultTargetPath(_sourcePath, r.StartSeconds, r.EndSeconds, ext), reserved);
+                j.Progress = 0;
+                jobs.Add(j);
+                SetRangeStatus(i, "未开始");
+            }
+            _jobs = jobs;
+            _jobReserved = reserved;
+            _jobProgress = new List<int>();
+            for (int i = 0; i < jobs.Count; i++) _jobProgress.Add(0);
+            _runTotal = jobs.Count;
+            _runOk = _runFail = _runStop = 0;
+            _runConcurrency = _concurrency;
+            _stopRequested = false;
+            _running = true;
+            _pgTotal.Value = 0;
+            UpdateRunButtons();
+            SetStatus("正在截取 0 / " + jobs.Count.ToString(CultureInfo.InvariantCulture), Color.FromArgb(0x1F, 0x4E, 0x79));
+
+            if (Log.IsReady) { try { Log.Close(); } catch { } }
+            Log.Open();
+            _ownsLog = true;
+            Log.Info(string.Format(CultureInfo.InvariantCulture, "===== {0} v{1} · {2}（无损复制）开始 =====",
+                AppConfig.AppName, AppConfig.AppVer, AppConfig.TrimFeatureName));
+            Log.Info("日志文件：" + Log.FilePath);
+            Log.Info(string.Format(CultureInfo.InvariantCulture, "源文件：{0}　区间 {1} 个　并发数 {2}",
+                _sourcePath, jobs.Count, _runConcurrency));
+            Log.Info("FFmpeg：" + ff);
+            AppendLogLine(Color.FromArgb(0x55, 0x55, 0x55), "开始无损截取：" + jobs.Count.ToString(CultureInfo.InvariantCulture)
+                + " 个区间，并发数 " + _runConcurrency.ToString(CultureInfo.InvariantCulture));
+
+            var th = new Thread(delegate()
+            {
+                Exception fatal = null;
+                try
+                {
+                    EncodeBatchRunner.Run(jobs.Count, _runConcurrency,
+                        delegate { return _stopRequested; },
+                        delegate(int idx) { RunCopyJob(idx); });
+                }
+                catch (Exception ex) { fatal = ex; }
+                string head = BuildRunHead(fatal);
+                try
+                {
+                    if (fatal != null) Log.Err("内部错误：" + fatal.ToString());
+                    Log.Info("===== " + head + " =====");
+                    Log.Info("日志结束：" + Log.FilePath);
+                }
+                catch { }
+                finally
+                {
+                    if (_ownsLog)
+                    {
+                        try { Log.Close(); } catch { }
+                        _ownsLog = false;
+                    }
+                }
+                Ui(delegate { FinishRunUi(fatal, head); });
+            });
+            th.IsBackground = true;
+            th.Start();
+        }
+
+        private void RunCopyJob(int idx)
+        {
+            TrimJob job = idx >= 0 && idx < _jobs.Count ? _jobs[idx] : null;
+            if (job == null) return;
+            string name = "";
+            try { name = Path.GetFileName(job.Source); } catch { name = job.Source; }
+            string tag = "[" + (idx + 1).ToString(CultureInfo.InvariantCulture) + "/"
+                + _runTotal.ToString(CultureInfo.InvariantCulture) + "]";
+            string head = "──── " + tag + " " + name + " "
+                + TrimPlanner.FormatTime(job.Range.StartSeconds) + "–" + TrimPlanner.FormatTime(job.Range.EndSeconds)
+                + " ────";
+            SetRangeStatusUi(job.Index, "截取中 0%");
+            Ui(delegate
+            {
+                AppendLogLine(Color.FromArgb(0x22, 0x22, 0x22), head);
+                AppendLogLine(Color.FromArgb(0x66, 0x66, 0x66),
+                    "    无损复制（-c copy）· 实际起点 " + TrimPlanner.FormatTime(job.ActualStart)
+                    + (job.Range.StartSeconds - job.ActualStart > 0.001
+                        ? "（早 " + (job.Range.StartSeconds - job.ActualStart).ToString("0.###", CultureInfo.InvariantCulture) + "s）" : ""));
+                AppendLogLine(Color.FromArgb(0x66, 0x66, 0x66), "    输出：" + job.Target);
+            });
+            Log.Step(head);
+            Log.Info("区间：" + TrimPlanner.FormatTime(job.Range.StartSeconds) + " – " + TrimPlanner.FormatTime(job.Range.EndSeconds)
+                + "　实际起点：" + TrimPlanner.FormatTime(job.ActualStart));
+            Log.Info("输出：" + job.Target);
+
+            long srcBytes = 0;
+            try { var sfi = new FileInfo(job.Source); if (sfi.Exists) srcBytes = sfi.Length; } catch { }
+
+            EncodeResult result = EncodeEngine.CopyTrim(_ffmpeg, job.Source, job.Target,
+                job.Range.StartSeconds, job.Range.EndSeconds,
+                delegate(string line)
+                {
+                    if (line == null) return;
+                    Log.Ff(string.Format(CultureInfo.InvariantCulture, "{0} {1}", tag, line));
+                },
+                delegate(int pct)
+                {
+                    job.Progress = pct;
+                    lock (_runGate) { if (_jobProgress != null && idx < _jobProgress.Count) _jobProgress[idx] = pct; }
+                    SetRangeStatusUi(job.Index, "截取中 " + pct.ToString(CultureInfo.InvariantCulture) + "%");
+                    Ui(delegate { UpdateOverallProgress(); });
+                },
+                delegate { return _stopRequested; },
+                null);
+
+            if (result.ExitCode == 0)
+            {
+                long outBytes = 0;
+                try { var ofi = new FileInfo(result.OutputPath); if (ofi.Exists) outBytes = ofi.Length; } catch { }
+                string tail = string.Format(CultureInfo.InvariantCulture, "完成：用时 {0:N1} 秒，{1} MB{2} → {3}",
+                    result.Seconds, Math.Round(outBytes / 1048576.0, 1),
+                    outBytes > 0 && srcBytes > 0 ? "（源 " + Math.Round(srcBytes / 1048576.0, 1).ToString(CultureInfo.InvariantCulture) + " MB）" : "",
+                    result.OutputPath);
+                Log.Ok(tail);
+                lock (_runGate) { _runOk++; }
+                job.Progress = 100;
+                lock (_runGate) { if (_jobProgress != null && idx < _jobProgress.Count) _jobProgress[idx] = 100; }
+                SetRangeStatusUi(job.Index, "完成");
+                Ui(delegate { AppendLogLine(Color.FromArgb(0x1F, 0x6F, 0x3F), tail); });
+            }
+            else if (result.ExitCode == EncodeEngine.StoppedExitCode)
+            {
+                string tail = string.Format(CultureInfo.InvariantCulture, "结果：已停止（用时 {0:N1} 秒），未完成的输出已清理", result.Seconds);
+                Log.Warn(tail);
+                lock (_runGate) { _runStop++; }
+                SetRangeStatusUi(job.Index, "已停止");
+                Ui(delegate { AppendLogLine(Color.FromArgb(0xB0, 0x50, 0x00), tail); });
+            }
+            else
+            {
+                FailureKind kind = FailureClassifier.Classify(result.Lines, result.ExitCode);
+                string tail = string.Format(CultureInfo.InvariantCulture, "结果：失败（退出码 {0}，用时 {1:N1} 秒，原因：{2} / {3}）",
+                    result.ExitCode, result.Seconds, FailureClassifier.Describe(kind), kind.ToString());
+                Log.Err(tail);
+                lock (_runGate) { _runFail++; }
+                SetRangeStatusUi(job.Index, "失败");
+                Ui(delegate
+                {
+                    AppendLogLine(Color.FromArgb(0xC0, 0x30, 0x30), tail);
+                    if (!string.IsNullOrEmpty(result.Error))
+                        AppendLogLine(Color.FromArgb(0xC0, 0x30, 0x30), "    " + result.Error);
+                });
+            }
+        }
+
+        private void SetRangeStatusUi(int rangeIndex, string status)
+        {
+            if (IsDisposed || Disposing) return;
+            if (InvokeRequired) { Ui(delegate { SetRangeStatusUi(rangeIndex, status); }); return; }
+            SetRangeStatus(rangeIndex, status);
+        }
+
+        private void UpdateOverallProgress()
+        {
+            int sum = 0, n = 0;
+            lock (_runGate)
+            {
+                if (_jobProgress == null) return;
+                n = _jobProgress.Count;
+                for (int i = 0; i < _jobProgress.Count; i++) sum += _jobProgress[i];
+            }
+            if (n <= 0) return;
+            int pct = Math.Min(100, Math.Max(0, sum / n));
+            try { _pgTotal.Value = pct; } catch { }
+            int ok, fail;
+            lock (_runGate) { ok = _runOk; fail = _runFail; }
+            SetStatus("正在截取：完成 " + ok.ToString(CultureInfo.InvariantCulture) + " / 共 "
+                + _runTotal.ToString(CultureInfo.InvariantCulture)
+                + (fail > 0 ? "，失败 " + fail.ToString(CultureInfo.InvariantCulture) : ""),
+                Color.FromArgb(0x1F, 0x4E, 0x79));
+        }
+
+        private void OnStop()
+        {
+            if (!_running) return;
+            _stopRequested = true;
+            _btnStop.Enabled = false;
+            AppendLogLine(Color.FromArgb(0xB0, 0x50, 0x00), "用户点击停止：正在中止运行中的 FFmpeg 进程…");
+            Log.Warn("用户请求停止：中止运行中的 FFmpeg 进程");
+        }
+
+        private string BuildRunHead(Exception fatal)
+        {
+            int ok, fail, stop, total;
+            lock (_runGate)
+            {
+                ok = _runOk; fail = _runFail; stop = _runStop; total = _runTotal;
+            }
+            int pending = 0;
+            if (_stopRequested) pending = Math.Max(0, total - ok - fail - stop);
+            string head = _stopRequested
+                ? ("已停止：成功 " + ok + " · 失败 " + fail + (pending > 0 ? " · 未处理 " + pending : ""))
+                : ("处理结束：成功 " + ok + " · 失败 " + fail + (stop > 0 ? " · 停止 " + stop : ""));
+            if (fatal != null) head += "（内部错误：" + fatal.Message + "）";
+            return head;
+        }
+
+        private void FinishRunUi(Exception fatal, string head)
+        {
+            _running = false;
+            _btnStop.Enabled = false;
+            UpdateRunButtons();
+            if (!_stopRequested && fatal == null)
+            {
+                lock (_runGate) { if (_jobProgress != null) for (int i = 0; i < _jobProgress.Count; i++) _jobProgress[i] = 100; }
+                try { _pgTotal.Value = 100; } catch { }
+            }
+            int ok, fail;
+            lock (_runGate) { ok = _runOk; fail = _runFail; }
+            SetStatus(head + "（输出目录：" + Path.Combine(Path.GetDirectoryName(_sourcePath) ?? ".", AppConfig.TrimOutSubDir) + "）",
+                _stopRequested ? Color.FromArgb(0xB0, 0x50, 0x00) : Color.FromArgb(0x1F, 0x6F, 0x3F));
+            AppendLogLine(_stopRequested ? Color.FromArgb(0xB0, 0x50, 0x00) : Color.FromArgb(0x1F, 0x4E, 0x79), head);
+            if (fatal != null)
+            {
+                MessageBox.Show(this, "执行过程发生内部错误：" + fatal.Message, AppConfig.TrimFeatureName,
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            if (_closeWhenStopped)
+            {
+                _closeWhenStopped = false;
+                Close();
+            }
+        }
+
+        // ======================= 日志/关闭 =======================
+
+        private void Ui(Action a)
+        {
+            if (a == null) return;
+            if (IsDisposed || Disposing || !IsHandleCreated) return;
+            try { BeginInvoke(a); } catch { }
+        }
+
+        private void AppendLogLine(Color color, string text)
+        {
+            if (_txtLog == null || _txtLog.IsDisposed) return;
+            if (InvokeRequired)
+            {
+                Ui(delegate { AppendLogLine(color, text); });
+                return;
+            }
+            int start = _txtLog.TextLength;
+            _txtLog.SelectionStart = start;
+            _txtLog.SelectionLength = 0;
+            _txtLog.SelectionColor = color;
+            _txtLog.AppendText(text + "\r\n");
+            _txtLog.SelectionColor = _txtLog.ForeColor;
+            try { SendMessage(_txtLog.Handle, 0x0115, (IntPtr)7, IntPtr.Zero); } catch { }
+        }
+
+        private void OnFormClosingHandler(object sender, FormClosingEventArgs e)
+        {
+            if (_running)
+            {
+                if (MessageBox.Show(this, "截取正在执行中，确定停止并关闭窗口吗？", AppConfig.TrimFeatureName,
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+                {
+                    e.Cancel = true;
+                    return;
+                }
+                _stopRequested = true;
+                _closeWhenStopped = true;
+                _formClosing = true;
+                if (_btnStop != null) _btnStop.Enabled = false;
+                AppendLogLine(Color.FromArgb(0xB0, 0x50, 0x00), "正在停止并关闭：等待当前任务收尾完成…");
+                e.Cancel = true;
+                return;
+            }
+            _formClosing = true;
+            _mainSeq++; _startSeq++; _endSeq++;
+            if (_ownsLog)
+            {
+                try { Log.Close(); } catch { }
+                _ownsLog = false;
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _formClosing = true;
+                _mainSeq++; _startSeq++; _endSeq++;
+                try { OutputPlanner.CleanupTempRoot(); } catch { }
+                if (_monoFont != null) { _monoFont.Dispose(); _monoFont = null; }
+                if (_timeFont != null) { _timeFont.Dispose(); _timeFont = null; }
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    /// <summary>自绘进度条：轨道 + 已添加区间色带 + 当前开始/结束标记 + 滑块；拖动时回调 ValueChanged，松手回调 DragEnded。</summary>
+    internal class TrimTrackBar : Control
+    {
+        private int _value;
+        private int _min;
+        private int _max = 1000;
+        private bool _dragging;
+        private List<TrimRange> _ranges;
+        private double _total;
+        private double _markerStart = -1;
+        private double _markerEnd = -1;
+        private const int Pad = 9;
+
+        public event EventHandler ValueChanged;
+        public event EventHandler DragEnded;
+
+        public TrimTrackBar()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint
+                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            TabStop = false;
+        }
+
+        public int Minimum
+        {
+            get { return _min; }
+            set { _min = value; Invalidate(); }
+        }
+
+        public int Maximum
+        {
+            get { return _max; }
+            set { _max = value < _min ? _min : value; Invalidate(); }
+        }
+
+        public int Value
+        {
+            get { return _value; }
+            set
+            {
+                int v = value < _min ? _min : (value > _max ? _max : value);
+                if (v == _value) return;
+                _value = v;
+                Invalidate();
+                if (ValueChanged != null) ValueChanged(this, EventArgs.Empty);
+            }
+        }
+
+        public void SetOverlay(List<TrimRange> ranges, double total, double markerStart, double markerEnd)
+        {
+            _ranges = ranges;
+            _total = total;
+            _markerStart = markerStart;
+            _markerEnd = markerEnd;
+            Invalidate();
+        }
+
+        private int Usable { get { return Math.Max(1, Width - Pad * 2); } }
+
+        private int XForValue(int v)
+        {
+            if (_max <= _min) return Pad;
+            double f = (double)(v - _min) / (_max - _min);
+            return Pad + (int)Math.Round(f * Usable);
+        }
+
+        private int XForTime(double t)
+        {
+            if (_total <= 0) return Pad;
+            double f = t / _total;
+            if (f < 0) f = 0;
+            if (f > 1) f = 1;
+            return Pad + (int)Math.Round(f * Usable);
+        }
+
+        private void SetFromX(int x)
+        {
+            double f = (double)(x - Pad) / Usable;
+            if (f < 0) f = 0;
+            if (f > 1) f = 1;
+            Value = _min + (int)Math.Round(f * (_max - _min));
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left) return;
+            _dragging = true;
+            Capture = true;
+            SetFromX(e.X);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (_dragging) SetFromX(e.X);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (!_dragging) return;
+            _dragging = false;
+            Capture = false;
+            SetFromX(e.X);
+            if (DragEnded != null) DragEnded(this, EventArgs.Empty);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(BackColor);
+            int midY = Height / 2;
+            int trackH = 6;
+            int left = Pad, right = Width - Pad;
+            using (var trackBrush = new SolidBrush(Color.FromArgb(0xD8, 0xD8, 0xD8)))
+                g.FillRectangle(trackBrush, left, midY - trackH / 2, right - left, trackH);
+
+            // 已添加区间色带（半透明蓝）
+            if (_ranges != null && _total > 0)
+            {
+                using (var band = new SolidBrush(Color.FromArgb(110, 70, 140, 220)))
+                {
+                    for (int i = 0; i < _ranges.Count; i++)
+                    {
+                        TrimRange r = _ranges[i];
+                        if (r == null) continue;
+                        int x1 = XForTime(r.StartSeconds);
+                        int x2 = XForTime(r.EndSeconds);
+                        if (x2 <= x1) x2 = x1 + 1;
+                        g.FillRectangle(band, x1, midY - 7, x2 - x1, 14);
+                    }
+                }
+            }
+
+            // 当前开始（绿）/结束（红）标记
+            if (_total > 0)
+            {
+                if (_markerStart >= 0)
+                {
+                    int xs = XForTime(_markerStart);
+                    using (var pen = new Pen(Color.FromArgb(0x1F, 0x8F, 0x4F), 2f))
+                        g.DrawLine(pen, xs, midY - 10, xs, midY + 10);
+                }
+                if (_markerEnd >= 0)
+                {
+                    int xe = XForTime(_markerEnd);
+                    using (var pen = new Pen(Color.FromArgb(0xD0, 0x40, 0x40), 2f))
+                        g.DrawLine(pen, xe, midY - 10, xe, midY + 10);
+                }
+            }
+
+            // 滑块
+            int xv = XForValue(_value);
+            using (var thumb = new SolidBrush(Color.FromArgb(0x1F, 0x6E, 0x9E)))
+            using (var border = new Pen(Color.White, 1.5f))
+            {
+                g.FillEllipse(thumb, xv - 7, midY - 7, 14, 14);
+                g.DrawEllipse(border, xv - 7, midY - 7, 14, 14);
+            }
+        }
+    }
+}

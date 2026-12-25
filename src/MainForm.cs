@@ -53,6 +53,7 @@ namespace FixVideoTimeLine
 
         public MainForm()
         {
+            Icon = AppIcon.Load();
             InitializeUi();
 
             UpdateFfmpegLabel();
