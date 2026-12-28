@@ -141,6 +141,7 @@ namespace FixVideoTimeLine
         public string PresetHardware = "p4";
         public AudioCodecKind DefaultAudioCodec = AudioCodecKind.Copy;
         public int DefaultAudioBitrateKbps = 192;
+        public int DefaultAudioSampleRateHz = 0;   // 0 = 保持源采样率（原始）
         public SubtitleMode DefaultSubtitleMode = SubtitleMode.Burn;
         public SubtitleStyle SubtitleStyle = new SubtitleStyle();
         public int Concurrency = 2;
@@ -170,6 +171,7 @@ namespace FixVideoTimeLine
             s.PresetHardware = PresetHardware;
             s.DefaultAudioCodec = DefaultAudioCodec;
             s.DefaultAudioBitrateKbps = DefaultAudioBitrateKbps;
+            s.DefaultAudioSampleRateHz = DefaultAudioSampleRateHz;
             s.DefaultSubtitleMode = DefaultSubtitleMode;
             s.SubtitleStyle = SubtitleStyle != null ? SubtitleStyle.Clone() : new SubtitleStyle();
             s.Concurrency = Concurrency;
@@ -200,6 +202,8 @@ namespace FixVideoTimeLine
             if (!EncodePlanner.IsHardwarePreset(PresetHardware)) PresetHardware = "p4";
             if (DefaultAudioBitrateKbps < 16) DefaultAudioBitrateKbps = 192;
             if (DefaultAudioBitrateKbps > 2000) DefaultAudioBitrateKbps = 2000;
+            if (DefaultAudioSampleRateHz != 0 && (DefaultAudioSampleRateHz < 8000 || DefaultAudioSampleRateHz > 192000))
+                DefaultAudioSampleRateHz = 0;
             if (DefaultSubtitleMode != SubtitleMode.None && DefaultSubtitleMode != SubtitleMode.Burn
                 && DefaultSubtitleMode != SubtitleMode.Soft) DefaultSubtitleMode = SubtitleMode.Burn;
             if (SubtitleStyle == null) SubtitleStyle = new SubtitleStyle();
@@ -380,6 +384,7 @@ namespace FixVideoTimeLine
             XmlStore.Elem(e, "PresetHardware", s.PresetHardware);
             XmlStore.Elem(e, "DefaultAudioCodec", s.DefaultAudioCodec.ToString());
             XmlStore.Elem(e, "DefaultAudioBitrateKbps", s.DefaultAudioBitrateKbps.ToString(CultureInfo.InvariantCulture));
+            XmlStore.Elem(e, "DefaultAudioSampleRateHz", s.DefaultAudioSampleRateHz.ToString(CultureInfo.InvariantCulture));
             XmlStore.Elem(e, "DefaultSubtitleMode", s.DefaultSubtitleMode.ToString());
             XmlStore.Elem(e, "Concurrency", s.Concurrency.ToString(CultureInfo.InvariantCulture));
             XmlStore.Elem(e, "DecodeMode", s.DecodeMode.ToString());
@@ -417,6 +422,7 @@ namespace FixVideoTimeLine
             s.PresetHardware = XmlStore.Str(e, "PresetHardware", s.PresetHardware);
             s.DefaultAudioCodec = XmlStore.EnumVal<AudioCodecKind>(e, "DefaultAudioCodec", s.DefaultAudioCodec);
             s.DefaultAudioBitrateKbps = XmlStore.Int(e, "DefaultAudioBitrateKbps", s.DefaultAudioBitrateKbps);
+            s.DefaultAudioSampleRateHz = XmlStore.Int(e, "DefaultAudioSampleRateHz", s.DefaultAudioSampleRateHz);
             s.DefaultSubtitleMode = XmlStore.EnumVal<SubtitleMode>(e, "DefaultSubtitleMode", s.DefaultSubtitleMode);
             s.Concurrency = XmlStore.Int(e, "Concurrency", s.Concurrency);
             s.DecodeMode = XmlStore.EnumVal<DecodeModeKind>(e, "DecodeMode", s.DecodeMode);
@@ -592,6 +598,14 @@ namespace FixVideoTimeLine
         }
     }
 
+    /// <summary>章节明细（ffprobe -show_chapters）。</summary>
+    internal class ChapterInfo
+    {
+        public double StartSeconds;
+        public double EndSeconds;
+        public string Title = "";
+    }
+
     internal class MediaInfo
     {
         public bool Probed;
@@ -615,6 +629,7 @@ namespace FixVideoTimeLine
         public string SampleAspectRatio = "";
         public string DisplayAspectRatio = "";
         public int ChapterCount;
+        public List<ChapterInfo> Chapters = new List<ChapterInfo>();
         public Dictionary<string, string> FormatTags = new Dictionary<string, string>();
         public int Width;
         public int Height;
@@ -646,6 +661,7 @@ namespace FixVideoTimeLine
             if (!string.IsNullOrEmpty(FormatLongName) && !string.Equals(FormatLongName, FormatName, StringComparison.OrdinalIgnoreCase))
                 fmt = FormatLongName + "（" + fmt + "）";
             sb.AppendLine("容器格式：" + fmt);
+            if (ChapterCount > 0) sb.AppendLine("章节数：" + ChapterCount.ToString(CultureInfo.InvariantCulture));
             sb.AppendLine(string.Format(CultureInfo.InvariantCulture,
                 "时长：{0:hh\\:mm\\:ss\\.fff}（{1:N1} 秒）　大小：{2:N1} MB　总码率：{3}",
                 TimeSpan.FromSeconds(Math.Max(0, DurationSeconds)), DurationSeconds, SizeBytes / 1048576.0,
@@ -709,11 +725,13 @@ namespace FixVideoTimeLine
         public string ExternalPath = "";
         public string DisplayName = "";
         public string SourceCodec = ""; // 源编码名（用于 MP4 copy 兼容判断）
+        public long SourceBitRate;     // 源音轨码率（bps，0=未知）——仅用于界面展示原始信息
         public bool Keep = true;
         public AudioCodecKind Codec = AudioCodecKind.Copy;
         public int BitrateKbps = 192;
         public int SourceSampleRate;   // 源音轨采样率（Hz，0=未知），用于判断是否改采样率
         public int SampleRateHz;       // 目标采样率（Hz，0=保持原始）
+        public int Channels;           // 目标声道数（0=不指定；仅合并重编码等场景强制统一）
         public double OffsetSeconds = 0;
         public string Note = "";
 
@@ -725,11 +743,13 @@ namespace FixVideoTimeLine
             t.ExternalPath = ExternalPath;
             t.DisplayName = DisplayName;
             t.SourceCodec = SourceCodec;
+            t.SourceBitRate = SourceBitRate;
             t.Keep = Keep;
             t.Codec = Codec;
             t.BitrateKbps = BitrateKbps;
             t.SourceSampleRate = SourceSampleRate;
             t.SampleRateHz = SampleRateHz;
+            t.Channels = Channels;
             t.OffsetSeconds = OffsetSeconds;
             t.Note = Note;
             return t;
@@ -787,6 +807,14 @@ namespace FixVideoTimeLine
         public double TrimDurationSeconds = 0;
         public bool HasTrim { get { return TrimDurationSeconds > 0.0005; } }
 
+        // 画面区域裁切（源像素坐标；仅裁切区域 ≠ 原始全画面时启用）
+        public bool CropEnabled = false;
+        public int CropX = 0;
+        public int CropY = 0;
+        public int CropW = 0;
+        public int CropH = 0;
+        public bool HasCrop { get { return CropEnabled && CropW > 0 && CropH > 0; } }
+
         // 规范化时产生的派生状态
         public bool AutoSwitchedToMkv = false;
         public string ContainerNote = "";
@@ -817,6 +845,8 @@ namespace FixVideoTimeLine
                 for (int i = 0; i < SoftSubtitles.Count; i++) t.SoftSubtitles.Add(SoftSubtitles[i].Clone());
             t.TrimStartSeconds = TrimStartSeconds;
             t.TrimDurationSeconds = TrimDurationSeconds;
+            t.CropEnabled = CropEnabled;
+            t.CropX = CropX; t.CropY = CropY; t.CropW = CropW; t.CropH = CropH;
             t.AutoSwitchedToMkv = AutoSwitchedToMkv;
             t.ContainerNote = ContainerNote;
             t.OverwriteDowngraded = OverwriteDowngraded;
@@ -852,6 +882,7 @@ namespace FixVideoTimeLine
             m.SampleAspectRatio = src.SampleAspectRatio;
             m.DisplayAspectRatio = src.DisplayAspectRatio;
             m.ChapterCount = src.ChapterCount;
+            m.Chapters = new List<ChapterInfo>(src.Chapters);
             if (src.FormatTags != null)
                 foreach (KeyValuePair<string, string> kv in src.FormatTags) m.FormatTags[kv.Key] = kv.Value;
             m.Width = src.Width;
@@ -1059,6 +1090,27 @@ namespace FixVideoTimeLine
             return kbps.ToString(CultureInfo.InvariantCulture) + "k";
         }
 
+        /// <summary>音轨原始编码显示（未知时返回「未知」）。</summary>
+        public static string AudioSourceCodecLabel(string codec)
+        {
+            return string.IsNullOrEmpty(codec) ? "未知" : codec.ToLowerInvariant();
+        }
+
+        /// <summary>音轨原始码率显示（bps → kbps / Mbps，未知返回「未知」）。</summary>
+        public static string AudioSourceBitrateLabel(long bps)
+        {
+            if (bps <= 0) return "未知";
+            if (bps >= 1000000)
+                return (bps / 1000000.0).ToString("0.##", CultureInfo.InvariantCulture) + " Mbps";
+            return Math.Round(bps / 1000.0).ToString("0", CultureInfo.InvariantCulture) + " kbps";
+        }
+
+        /// <summary>音轨原始采样率显示（Hz，未知返回「未知」）。</summary>
+        public static string AudioSourceSampleRateLabel(int hz)
+        {
+            return hz > 0 ? hz.ToString(CultureInfo.InvariantCulture) + " Hz" : "未知";
+        }
+
         /// <summary>编码后输出文件相对源文件的体积变化（百分比，正=增大、负=减小）。
         /// 源文件或输出大小未知时返回 0。</summary>
         public static double SizeDeltaPercent(long sourceBytes, long outputBytes)
@@ -1257,11 +1309,12 @@ namespace FixVideoTimeLine
                     p.SourceIndex = a.Index;
                     p.DisplayName = a.Describe();
                     p.SourceCodec = a.Codec;
+                    p.SourceBitRate = a.BitRate;
                     p.Keep = true;
                     p.Codec = t.Settings.DefaultAudioCodec;
                     p.BitrateKbps = t.Settings.DefaultAudioBitrateKbps;
                     p.SourceSampleRate = a.SampleRate;
-                    p.SampleRateHz = 0;
+                    p.SampleRateHz = t.Settings.DefaultAudioSampleRateHz;
                     p.OffsetSeconds = 0;
                     t.AudioTracks.Add(p);
                 }
@@ -1339,6 +1392,24 @@ namespace FixVideoTimeLine
             // 截取参数归一：非法值按不截取处理
             if (double.IsNaN(t.TrimStartSeconds) || double.IsInfinity(t.TrimStartSeconds) || t.TrimStartSeconds < 0) t.TrimStartSeconds = 0;
             if (double.IsNaN(t.TrimDurationSeconds) || double.IsInfinity(t.TrimDurationSeconds) || t.TrimDurationSeconds < 0.0005) t.TrimDurationSeconds = 0;
+            // 裁切参数归一：宽高取偶、x/y 整数钳制；全画面视为未启用裁切
+            if (t.CropEnabled)
+            {
+                int sw = t.SourceInfo != null ? t.SourceInfo.Width : 0;
+                int sh = t.SourceInfo != null ? t.SourceInfo.Height : 0;
+                int ox, oy, ow, oh;
+                CropPlanner.NormalizeCrop(sw, sh, t.CropX, t.CropY, t.CropW, t.CropH, out ox, out oy, out ow, out oh);
+                t.CropX = ox; t.CropY = oy; t.CropW = ow; t.CropH = oh;
+                if (CropPlanner.IsFullFrame(sw, sh, ox, oy, ow, oh))
+                {
+                    t.CropEnabled = false;
+                    t.CropX = 0; t.CropY = 0; t.CropW = 0; t.CropH = 0;
+                }
+            }
+            else { t.CropX = 0; t.CropY = 0; t.CropW = 0; t.CropH = 0; }
+            // 裁切必须重编码：仅当当前编码是 copy 时自动改为 H.265（Q4 选 A）；警告在 warns 建立后追加
+            bool cropForcedH265 = t.HasCrop && t.Settings.VideoCodec == VideoCodecKind.Copy;
+            if (cropForcedH265) t.Settings.VideoCodec = VideoCodecKind.H265;
 
             // 1) 容器自动锁定 MKV（多音轨 / 软字幕）；条件取消后自动切回 MP4
             string lockReason;
@@ -1370,6 +1441,7 @@ namespace FixVideoTimeLine
 
             // 2) 音轨：偏移要求重编码；MP4 下不兼容的 copy 强制转 AAC
             var warns = new List<string>();
+            if (cropForcedH265) warns.Add("已启用画面裁切，视频编码由复制改为 H.265 重编码");
             if (t.Settings.VideoCodec == VideoCodecKind.Copy && t.Settings.DefaultSubtitleMode == SubtitleMode.Burn)
             {
                 // 视频流直拷不重编码，烧录（需重渲染）不可能实现
@@ -1647,8 +1719,15 @@ namespace FixVideoTimeLine
             string prefix = "";
             if (t.HasTrim)
             {
-                prefix = "截取 " + TrimPlanner.FormatTime(t.TrimStartSeconds) + "–"
+                prefix += "截取 " + TrimPlanner.FormatTime(t.TrimStartSeconds) + "–"
                     + TrimPlanner.FormatTime(t.TrimStartSeconds + t.TrimDurationSeconds) + " ";
+            }
+            if (t.HasCrop)
+            {
+                prefix += "裁切 " + t.CropW.ToString(CultureInfo.InvariantCulture) + "×"
+                    + t.CropH.ToString(CultureInfo.InvariantCulture) + "@("
+                    + t.CropX.ToString(CultureInfo.InvariantCulture) + ","
+                    + t.CropY.ToString(CultureInfo.InvariantCulture) + ") ";
             }
             if (t.Settings.VideoCodec == VideoCodecKind.Copy) return prefix + "视频流复制（不重编码）";
             return prefix + VideoSummaryCore(t);
@@ -1770,6 +1849,7 @@ namespace FixVideoTimeLine
         public static bool NeedsCpuVideoFilter(EncodeTask task)
         {
             if (task == null || task.Settings == null) return false;
+            if (task.HasCrop) return true;   // crop 为 CPU 滤镜：硬件帧需 hwdownload
             if (task.Settings.DefaultSubtitleMode != SubtitleMode.Burn) return false;
             if (task.BurnSourceKind == SubKind.External) return !string.IsNullOrEmpty(task.BurnExternalPath);
             if (task.BurnEmbeddedIndex < 0) return false;
@@ -1939,6 +2019,8 @@ namespace FixVideoTimeLine
         public static string BuildScaleFilter(EncodeTask task)
         {
             EncodeSettings st = task.Settings;
+            // 裁切任务直接按裁切区域尺寸输出，不做缩放（Q6 修订）
+            if (task.HasCrop) return null;
             if (string.IsNullOrEmpty(st.ResolutionMode) || st.ResolutionMode == "original") return null;
             int srcW = task.SourceInfo != null ? task.SourceInfo.Width : 0;
             int srcH = task.SourceInfo != null ? task.SourceInfo.Height : 0;
@@ -2196,7 +2278,10 @@ namespace FixVideoTimeLine
             EncodeSettings st = task.Settings;
             EncodeContainer container = st.Container;
             GpuPathPlan plan = PlanGpuPath(task, task.Capability, forceSoftware, tier);
-            bool copyVideo = st.VideoCodec == VideoCodecKind.Copy;
+            // 防御：裁切绝不能与视频流复制并存（NormalizeTask 已兜底，此处避免直接调用绕过）
+            bool copyVideo = st.VideoCodec == VideoCodecKind.Copy && !task.HasCrop;
+            if (task.HasCrop && st.VideoCodec == VideoCodecKind.Copy)
+                cmd.Warnings.Add("已启用画面裁切，不能视频流复制；本次按 H.265 重编码执行");
             bool hardware = !copyVideo && plan.Encoder != "libx265" && plan.Encoder != "libx264";
             cmd.GpuPathSummary = plan.Describe;
             cmd.ResolvedBitDepth = plan.BitDepth;
@@ -2248,6 +2333,8 @@ namespace FixVideoTimeLine
             if (!copyVideo)
             {
             if (plan.NeedDownload) { vf.Add("hwdownload"); vf.Add("format=" + plan.PixFmt); }
+            // 画面裁切：源像素坐标，在 fps / 缩放 / 字幕之前
+            if (task.HasCrop) vf.Add(CropPlanner.BuildCropFilter(task.CropX, task.CropY, task.CropW, task.CropH));
             // 先丢帧再缩放：120fps → 30fps 可省掉 3/4 的缩放/滤镜工作量
             if (plan.FpsPrefixed && st.Fps > 0)
                 vf.Add("fps=" + st.Fps.ToString("0.###", CultureInfo.InvariantCulture));
@@ -2333,6 +2420,7 @@ namespace FixVideoTimeLine
             var audioCodecs = new List<AudioCodecKind>();
             var audioBitrates = new List<int>();
             var audioSampleRates = new List<int>();
+            var audioChannels = new List<int>();
             for (int k = 0; k < keptAudio.Count; k++)
             {
                 AudioTrackPlan a = keptAudio[k];
@@ -2384,6 +2472,7 @@ namespace FixVideoTimeLine
                 audioBitrates.Add(kbps);
                 if (codec == AudioCodecKind.Copy) sampleRate = 0; // copy 不能改采样率
                 audioSampleRates.Add(sampleRate);
+                audioChannels.Add(a.Channels);
             }
 
             // ---- 软字幕输入 ----
@@ -2449,6 +2538,7 @@ namespace FixVideoTimeLine
 
             // ---- 视频编码参数 ----
             string enc = plan.Encoder;
+            if (task.HasCrop && enc == "copy") enc = VideoEncoderName(VideoCodecKind.H265, hardware, st.Hardware);
             args.Add("-c:v"); args.Add(enc);
             if (plan.SetPixFmt) { args.Add("-pix_fmt"); args.Add(plan.PixFmt); }
             bool needHvc1 = container == EncodeContainer.Mp4
@@ -2521,6 +2611,10 @@ namespace FixVideoTimeLine
                 if (codec != AudioCodecKind.Copy && audioSampleRates[k] > 0)
                 {
                     args.Add("-ar:a" + idx); args.Add(audioSampleRates[k].ToString(CultureInfo.InvariantCulture));
+                }
+                if (codec != AudioCodecKind.Copy && audioChannels[k] > 0)
+                {
+                    args.Add("-ac:a" + idx); args.Add(audioChannels[k].ToString(CultureInfo.InvariantCulture));
                 }
             }
 
@@ -2616,6 +2710,7 @@ namespace FixVideoTimeLine
             EncodeSettings ds = target.Settings;
             ds.DefaultAudioCodec = ts.DefaultAudioCodec;
             ds.DefaultAudioBitrateKbps = ts.DefaultAudioBitrateKbps;
+            ds.DefaultAudioSampleRateHz = ts.DefaultAudioSampleRateHz;
             ds.DefaultSubtitleMode = ts.DefaultSubtitleMode;
             ds.SubtitleStyle = ts.SubtitleStyle != null ? ts.SubtitleStyle.Clone() : new SubtitleStyle();
             // 音轨：按轨位套用
@@ -2648,7 +2743,7 @@ namespace FixVideoTimeLine
                         d.Keep = true;
                         d.Codec = AudioCodecKind.Copy;
                         d.BitrateKbps = ds.DefaultAudioBitrateKbps;
-                        d.SampleRateHz = 0;
+                        d.SampleRateHz = ds.DefaultAudioSampleRateHz;
                         d.OffsetSeconds = 0;
                     }
                 }
@@ -2763,6 +2858,11 @@ namespace FixVideoTimeLine
             XmlStore.Elem(e, "BurnOffsetSeconds", XmlStore.Num(t.BurnOffsetSeconds));
             XmlStore.Elem(e, "TrimStartSeconds", XmlStore.Num(t.TrimStartSeconds));
             XmlStore.Elem(e, "TrimDurationSeconds", XmlStore.Num(t.TrimDurationSeconds));
+            XmlStore.Elem(e, "CropEnabled", t.CropEnabled ? "true" : "false");
+            XmlStore.Elem(e, "CropX", t.CropX.ToString(CultureInfo.InvariantCulture));
+            XmlStore.Elem(e, "CropY", t.CropY.ToString(CultureInfo.InvariantCulture));
+            XmlStore.Elem(e, "CropW", t.CropW.ToString(CultureInfo.InvariantCulture));
+            XmlStore.Elem(e, "CropH", t.CropH.ToString(CultureInfo.InvariantCulture));
             EncodeSettingsXml.Write(e, t.Settings);
             WriteMediaInfo(e, t.SourceInfo);
             WriteAudioTracks(e, t.AudioTracks);
@@ -2791,6 +2891,11 @@ namespace FixVideoTimeLine
             t.BurnOffsetSeconds = XmlStore.Dbl(e, "BurnOffsetSeconds", t.BurnOffsetSeconds);
             t.TrimStartSeconds = XmlStore.Dbl(e, "TrimStartSeconds", t.TrimStartSeconds);
             t.TrimDurationSeconds = XmlStore.Dbl(e, "TrimDurationSeconds", t.TrimDurationSeconds);
+            t.CropEnabled = XmlStore.Bool(e, "CropEnabled", t.CropEnabled);
+            t.CropX = XmlStore.Int(e, "CropX", t.CropX);
+            t.CropY = XmlStore.Int(e, "CropY", t.CropY);
+            t.CropW = XmlStore.Int(e, "CropW", t.CropW);
+            t.CropH = XmlStore.Int(e, "CropH", t.CropH);
             t.Settings = EncodeSettingsXml.Read(e);
             t.SourceInfo = ReadMediaInfo(e);
             t.AudioTracks = ReadAudioTracks(e);
@@ -2944,11 +3049,13 @@ namespace FixVideoTimeLine
                 XmlStore.Elem(ae, "ExternalPath", a.ExternalPath);
                 XmlStore.Elem(ae, "DisplayName", a.DisplayName);
                 XmlStore.Elem(ae, "SourceCodec", a.SourceCodec);
+                XmlStore.Elem(ae, "SourceBitRate", a.SourceBitRate.ToString(CultureInfo.InvariantCulture));
                 XmlStore.Elem(ae, "Keep", a.Keep ? "true" : "false");
                 XmlStore.Elem(ae, "Codec", a.Codec.ToString());
                 XmlStore.Elem(ae, "BitrateKbps", a.BitrateKbps.ToString(CultureInfo.InvariantCulture));
                 XmlStore.Elem(ae, "SourceSampleRate", a.SourceSampleRate.ToString(CultureInfo.InvariantCulture));
                 XmlStore.Elem(ae, "SampleRateHz", a.SampleRateHz.ToString(CultureInfo.InvariantCulture));
+                XmlStore.Elem(ae, "Channels", a.Channels.ToString(CultureInfo.InvariantCulture));
                 XmlStore.Elem(ae, "OffsetSeconds", XmlStore.Num(a.OffsetSeconds));
                 XmlStore.Elem(ae, "Note", a.Note);
             }
@@ -2967,11 +3074,13 @@ namespace FixVideoTimeLine
                 a.ExternalPath = XmlStore.Str(al[i], "ExternalPath", a.ExternalPath);
                 a.DisplayName = XmlStore.Str(al[i], "DisplayName", a.DisplayName);
                 a.SourceCodec = XmlStore.Str(al[i], "SourceCodec", a.SourceCodec);
+                a.SourceBitRate = XmlStore.Long(al[i], "SourceBitRate", a.SourceBitRate);
                 a.Keep = XmlStore.Bool(al[i], "Keep", a.Keep);
                 a.Codec = XmlStore.EnumVal<AudioCodecKind>(al[i], "Codec", a.Codec);
                 a.BitrateKbps = XmlStore.Int(al[i], "BitrateKbps", a.BitrateKbps);
                 a.SourceSampleRate = XmlStore.Int(al[i], "SourceSampleRate", a.SourceSampleRate);
                 a.SampleRateHz = XmlStore.Int(al[i], "SampleRateHz", a.SampleRateHz);
+                a.Channels = XmlStore.Int(al[i], "Channels", a.Channels);
                 a.OffsetSeconds = XmlStore.Dbl(al[i], "OffsetSeconds", a.OffsetSeconds);
                 a.Note = XmlStore.Str(al[i], "Note", a.Note);
                 list.Add(a);

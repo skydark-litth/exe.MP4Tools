@@ -80,8 +80,11 @@ namespace FixVideoTimeLine
         private RadioButton _rbCopy, _rbExact;
         private ListView _lvRanges;
         private Button _btnRun, _btnStop;
+        private Font _boldFont;
+        private Label _lblConc;
         private ComboBox _cmbConcurrency;
         private ProgressBar _pgTotal;
+        private ProgressBarSkin _pgTotalSkin;
         private Label _lblStatus;
         private RichTextBox _txtLog;
         private Font _monoFont;
@@ -130,6 +133,8 @@ namespace FixVideoTimeLine
             BuildPreviewGroup();
             BuildRangeGroup();
             BuildWorkGroup();
+            DpiScaling.Apply(this);
+            LayoutRunButtons();
         }
 
         private GroupBox MakeGroup(string text, int x, int y, int w, int h)
@@ -170,6 +175,26 @@ namespace FixVideoTimeLine
             b.Size = new Size(w, h);
             parent.Controls.Add(b);
             return b;
+        }
+
+        /// <summary>执行区按钮行靠右排列：… 并发数：[下拉]   [主操作][停止]（按组内当前客户区宽度右对齐，右端留 14 逻辑像素边距）。</summary>
+        private void LayoutRunButtons()
+        {
+            if (_btnRun == null || _btnStop == null) return;
+            Control g = _btnRun.Parent;
+            if (g == null) return;
+            int pad = g.LogicalToDeviceUnits(14);
+            int gap = g.LogicalToDeviceUnits(10);
+            int right = g.ClientSize.Width - pad;
+            int y = _btnRun.Top;
+            _btnStop.Location = new Point(right - _btnStop.Width, y);
+            _btnRun.Location = new Point(_btnStop.Left - gap - _btnRun.Width, y);
+            if (_lblConc != null && _cmbConcurrency != null)
+            {
+                int sep = g.LogicalToDeviceUnits(14);
+                _cmbConcurrency.Location = new Point(_btnRun.Left - sep - _cmbConcurrency.Width, _cmbConcurrency.Top);
+                _lblConc.Location = new Point(_cmbConcurrency.Left - g.LogicalToDeviceUnits(4) - _lblConc.Width, _lblConc.Top);
+            }
         }
 
         private void BuildSourceGroup()
@@ -378,17 +403,21 @@ namespace FixVideoTimeLine
         {
             var g = MakeGroup("执行", 8, 748, 1184, 192);
 
-            _btnRun = MakeButton("开始无损截取", 14, 20, 150, 36, g);
+            // 操作按钮统一风格：按钮靠右集中、主操作加粗（与重编码窗口操作条一致）
+            _boldFont = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
+            _btnRun = MakeButton("开始无损截取", 14, 20, 150, 34, g);
+            _btnRun.Font = _boldFont;
             _btnRun.Click += delegate { OnRun(); };
-            _btnStop = MakeButton("停止", 176, 20, 110, 36, g);
+            _btnStop = MakeButton("停止", 176, 20, 110, 34, g);
             _btnStop.Click += delegate { OnStop(); };
             _btnStop.Enabled = false;
 
-            MakeLabel("并发数：", 304, 26, 54, 24, g);
+            // 并发数放在按钮行、靠右按钮组的左侧（与重编码窗口操作条一致）
+            _lblConc = MakeLabel("并发数：", 14, 25, 54, 24, g);
             _cmbConcurrency = new ComboBox();
             _cmbConcurrency.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbConcurrency.Location = new Point(360, 22);
-            _cmbConcurrency.Size = new Size(60, 28);
+            _cmbConcurrency.Location = new Point(70, 23);
+            _cmbConcurrency.Size = new Size(60, 26);
             for (int i = 1; i <= 5; i++) _cmbConcurrency.Items.Add(i.ToString(CultureInfo.InvariantCulture));
             _cmbConcurrency.SelectedIndex = 1;
             _cmbConcurrency.SelectedIndexChanged += delegate
@@ -399,20 +428,25 @@ namespace FixVideoTimeLine
             };
             g.Controls.Add(_cmbConcurrency);
 
+            g.Resize += delegate { LayoutRunButtons(); };
+
             _pgTotal = new ProgressBar();
-            _pgTotal.Location = new Point(440, 24);
-            _pgTotal.Size = new Size(730, 24);
+            _pgTotal.Location = new Point(14, 58);
+            _pgTotal.Size = new Size(1156, 26);
             _pgTotal.Minimum = 0;
             _pgTotal.Maximum = 100;
             g.Controls.Add(_pgTotal);
+            // 进度条统一风格：文字绘制在条形内部（与修复/重编码/混流一致）
+            _pgTotalSkin = new ProgressBarSkin(_pgTotal, _monoFont);
+            LayoutRunButtons();
 
-            _lblStatus = MakeLabel("", 14, 62, 1156, 22, g);
+            _lblStatus = MakeLabel("", 14, 86, 1156, 22, g);
             _lblStatus.ForeColor = Color.FromArgb(0x55, 0x55, 0x55);
             _lblStatus.UseMnemonic = false;
 
             _txtLog = new RichTextBox();
-            _txtLog.Location = new Point(14, 88);
-            _txtLog.Size = new Size(1156, 82);
+            _txtLog.Location = new Point(14, 112);
+            _txtLog.Size = new Size(1156, 66);
             _txtLog.ReadOnly = true;
             _txtLog.BackColor = Color.White;
             _txtLog.BorderStyle = BorderStyle.FixedSingle;
@@ -1352,6 +1386,11 @@ namespace FixVideoTimeLine
             if (_cmbStep != null) _cmbStep.Enabled = idle;
         }
 
+        private void SetProgressCaption(string text)
+        {
+            if (_pgTotalSkin != null) _pgTotalSkin.SetText(text, null);
+        }
+
         private void SetStatus(string text, Color color)
         {
             if (_lblStatus == null) return;
@@ -1468,6 +1507,7 @@ namespace FixVideoTimeLine
             _stopRequested = false;
             _running = true;
             _pgTotal.Value = 0;
+            SetProgressCaption("总进度：0%");
             UpdateRunButtons();
             SetStatus("正在截取 0 / " + jobs.Count.ToString(CultureInfo.InvariantCulture), Color.FromArgb(0x1F, 0x4E, 0x79));
 
@@ -1620,6 +1660,7 @@ namespace FixVideoTimeLine
             if (n <= 0) return;
             int pct = Math.Min(100, Math.Max(0, sum / n));
             try { _pgTotal.Value = pct; } catch { }
+            SetProgressCaption("总进度：" + pct.ToString(CultureInfo.InvariantCulture) + "%");
             int ok, fail;
             lock (_runGate) { ok = _runOk; fail = _runFail; }
             SetStatus("正在截取：完成 " + ok.ToString(CultureInfo.InvariantCulture) + " / 共 "
@@ -1662,7 +1703,9 @@ namespace FixVideoTimeLine
             {
                 lock (_runGate) { if (_jobProgress != null) for (int i = 0; i < _jobProgress.Count; i++) _jobProgress[i] = 100; }
                 try { _pgTotal.Value = 100; } catch { }
+                SetProgressCaption("总进度：100%");
             }
+            else if (_stopRequested) SetProgressCaption("已停止");
             int ok, fail;
             lock (_runGate) { ok = _runOk; fail = _runFail; }
             SetStatus(head + "（输出目录：" + Path.Combine(Path.GetDirectoryName(_sourcePath) ?? ".", AppConfig.TrimOutSubDir) + "）",
@@ -1726,8 +1769,10 @@ namespace FixVideoTimeLine
                 _formClosing = true;
                 _mainSeq++; _startSeq++; _endSeq++;
                 try { OutputPlanner.CleanupTempRoot(); } catch { }
+                if (_pgTotalSkin != null) { _pgTotalSkin.Dispose(); _pgTotalSkin = null; }
                 if (_monoFont != null) { _monoFont.Dispose(); _monoFont = null; }
                 if (_timeFont != null) { _timeFont.Dispose(); _timeFont = null; }
+                if (_boldFont != null) { _boldFont.Dispose(); _boldFont = null; }
             }
             base.Dispose(disposing);
         }
@@ -1744,7 +1789,7 @@ namespace FixVideoTimeLine
         private double _total;
         private double _markerStart = -1;
         private double _markerEnd = -1;
-        private const int Pad = 9;
+        private int Pad { get { return DpiScaling.S(this, 9); } }
 
         public event EventHandler ValueChanged;
         public event EventHandler DragEnded;
@@ -1846,7 +1891,10 @@ namespace FixVideoTimeLine
             Graphics g = e.Graphics;
             g.Clear(BackColor);
             int midY = Height / 2;
-            int trackH = 6;
+            int trackH = DpiScaling.S(this, 6);
+            int bandHalf = DpiScaling.S(this, 7);
+            int markHalf = DpiScaling.S(this, 10);
+            int thumbHalf = DpiScaling.S(this, 7);
             int left = Pad, right = Width - Pad;
             using (var trackBrush = new SolidBrush(Color.FromArgb(0xD8, 0xD8, 0xD8)))
                 g.FillRectangle(trackBrush, left, midY - trackH / 2, right - left, trackH);
@@ -1863,7 +1911,7 @@ namespace FixVideoTimeLine
                         int x1 = XForTime(r.StartSeconds);
                         int x2 = XForTime(r.EndSeconds);
                         if (x2 <= x1) x2 = x1 + 1;
-                        g.FillRectangle(band, x1, midY - 7, x2 - x1, 14);
+                        g.FillRectangle(band, x1, midY - bandHalf, x2 - x1, bandHalf * 2);
                     }
                 }
             }
@@ -1874,24 +1922,24 @@ namespace FixVideoTimeLine
                 if (_markerStart >= 0)
                 {
                     int xs = XForTime(_markerStart);
-                    using (var pen = new Pen(Color.FromArgb(0x1F, 0x8F, 0x4F), 2f))
-                        g.DrawLine(pen, xs, midY - 10, xs, midY + 10);
+                    using (var pen = new Pen(Color.FromArgb(0x1F, 0x8F, 0x4F), DpiScaling.Sf(this, 2.0)))
+                        g.DrawLine(pen, xs, midY - markHalf, xs, midY + markHalf);
                 }
                 if (_markerEnd >= 0)
                 {
                     int xe = XForTime(_markerEnd);
-                    using (var pen = new Pen(Color.FromArgb(0xD0, 0x40, 0x40), 2f))
-                        g.DrawLine(pen, xe, midY - 10, xe, midY + 10);
+                    using (var pen = new Pen(Color.FromArgb(0xD0, 0x40, 0x40), DpiScaling.Sf(this, 2.0)))
+                        g.DrawLine(pen, xe, midY - markHalf, xe, midY + markHalf);
                 }
             }
 
             // 滑块
             int xv = XForValue(_value);
             using (var thumb = new SolidBrush(Color.FromArgb(0x1F, 0x6E, 0x9E)))
-            using (var border = new Pen(Color.White, 1.5f))
+            using (var border = new Pen(Color.White, DpiScaling.Sf(this, 1.5)))
             {
-                g.FillEllipse(thumb, xv - 7, midY - 7, 14, 14);
-                g.DrawEllipse(border, xv - 7, midY - 7, 14, 14);
+                g.FillEllipse(thumb, xv - thumbHalf, midY - thumbHalf, thumbHalf * 2, thumbHalf * 2);
+                g.DrawEllipse(border, xv - thumbHalf, midY - thumbHalf, thumbHalf * 2, thumbHalf * 2);
             }
         }
     }

@@ -179,7 +179,7 @@ namespace FixVideoTimeLine
             gb2.Controls.Add(_lblReplaceDesc);
 
             _chkSkip = new CheckBox();
-            _chkSkip.Text = "输出已存在时跳过（不勾选则覆盖）";
+            _chkSkip.Text = "输出已存在时跳过（不勾选则自动加序号不覆盖）";
             _chkSkip.Location = new Point(14, 216);
             _chkSkip.Size = new Size(360, 22);
             gb2.Controls.Add(_chkSkip);
@@ -191,19 +191,19 @@ namespace FixVideoTimeLine
             gb4.Size = new Size(736, 140);
             Controls.Add(gb4);
 
-            _btnRun = MakeButton("开始修复", 14, 22, 130, 34);
+            _btnOpen = MakeButton("打开输出目录", 364, 22, 118, 34);
+            _btnOpen.Click += delegate { OnOpenOutput(); };
+            gb4.Controls.Add(_btnOpen);
+
+            _btnRun = MakeButton("开始修复", 492, 22, 130, 34);
             _btnRun.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
             _btnRun.Click += delegate { RunFix(); };
             gb4.Controls.Add(_btnRun);
 
-            _btnCancel = MakeButton("停止", 154, 22, 90, 34);
+            _btnCancel = MakeButton("停止", 632, 22, 90, 34);
             _btnCancel.Enabled = false;
             _btnCancel.Click += delegate { OnCancel(); };
             gb4.Controls.Add(_btnCancel);
-
-            _btnOpen = MakeButton("打开输出目录", 604, 22, 118, 34);
-            _btnOpen.Click += delegate { OnOpenOutput(); };
-            gb4.Controls.Add(_btnOpen);
 
             _lblStatus = new Label();
             _lblStatus.Text = "就绪";
@@ -259,6 +259,7 @@ namespace FixVideoTimeLine
                 string[] items = e.Data.GetData(DataFormats.FileDrop) as string[];
                 if (items != null && items.Length > 0) ApplyInput(new List<string>(items));
             };
+            DpiScaling.Apply(this);
         }
 
         private static Button MakeButton(string text, int x, int y, int w, int h)
@@ -902,7 +903,7 @@ namespace FixVideoTimeLine
 
             string modeLabel = mode == OutputMode.SameDirectory
                 ? "同目录加 _genpts 后缀（源文件不变）"
-                : (overwrite ? "覆盖原文件（成功后直接替换，不可恢复）" : "genpts 子目录（源文件不变）");
+                : (overwrite ? "覆盖原文件（成功后直接替换，不可恢复）" : AppConfig.OutSubDir + " 子目录（源文件不变）");
             Log.Open();
             Log.Info(string.Format(CultureInfo.InvariantCulture, "===== {0} v{1} 开始 =====", AppConfig.AppName, AppConfig.AppVer));
             Log.Info("日志文件：" + Log.FilePath);
@@ -936,8 +937,11 @@ namespace FixVideoTimeLine
                     string name = Path.GetFileName(file);
                     string tag = string.Format(CultureInfo.InvariantCulture, "[{0}/{1}]", idx + 1, files.Count);
                     string finalPath = OutputPlanner.FinalPath(file, mode);
+                    // 未勾选跳过时，目标已存在则自动加 _1/_2 避让，不覆盖其他功能的结果
+                    if (!overwrite && !skipExists)
+                        finalPath = OutputPlanner.ResolveConflictPath(finalPath);
                     // 覆盖模式：finalPath 即源文件本身，ffmpeg 实际写 temp 下的临时工作文件，成功后再替换
-                    string workFile = OutputPlanner.WorkingPath(file, mode);
+                    string workFile = overwrite ? OutputPlanner.WorkingPath(file, mode) : finalPath;
 
                     // ──── 紧凑块：每个文件的信息只出现一次，形成「任务 ↔ 结果」一一对应 ────
                     // ① 块首：序号 + 文件名（屏幕与日志都只在这一行出现文件名）

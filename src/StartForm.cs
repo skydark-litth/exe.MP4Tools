@@ -54,7 +54,7 @@ namespace FixVideoTimeLine
         {
             Icon = AppIcon.Load();
             InitializeUi();
-            Shown += delegate { StartFfmpegCheck(); };
+            Shown += delegate { StartExpiredCleanup(); StartFfmpegCheck(); };
             FormClosing += delegate(object s, FormClosingEventArgs e)
             {
                 if (_ffBusy)
@@ -85,7 +85,7 @@ namespace FixVideoTimeLine
         private void InitializeUi()
         {
             Text = AppConfig.AppName + "  v" + AppConfig.AppVer;
-            ClientSize = new Size(700, 420);
+            ClientSize = new Size(800, 464);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -125,21 +125,55 @@ namespace FixVideoTimeLine
                        "窗口按编码配置处理。同一视频可添加多个区间，每个区间生成一个片段。",
                 CreateForm = delegate { return new TrimForm(); }
             });
+            _features.Add(new FeatureItem
+            {
+                Name = AppConfig.CropFeatureName,
+                Desc = "按画面区域裁切视频：在预览图上框选或输入 x / y / 宽 / 高，\r\n" +
+                       "支持比例锁定与自动检测黑边；裁切决定输出分辨率（不缩放）。\r\n\r\n" +
+                       "设定好后交接给「视频重编码」窗口，按当前编码配置作为未开始任务入队；\r\n" +
+                       "启用裁切时视频流复制会自动改为 H.265 重编码。",
+                CreateForm = delegate { return new CropForm(); }
+            });
+            _features.Add(new FeatureItem
+            {
+                Name = AppConfig.MuxFeatureName,
+                Desc = "按轨级混流（mux）或多视频合并（concat）生成新文件：\r\n" +
+                       "混流可勾选多个文件的视频 / 音频 / 字幕轨并调整输出轨顺序；\r\n" +
+                       "合并按文件列表顺序首尾拼接，执行前预检编码参数是否一致。\r\n\r\n" +
+                       "两种模式均为 stream copy 并附加时间轴重编参数，速度快、画质无损；\r\n" +
+                       "默认输出到 <源目录>\\FFoutput\\，目标已存在时自动加序号不覆盖。",
+                CreateForm = delegate { return new MuxForm(); }
+            });
+            _features.Add(new FeatureItem
+            {
+                Name = AppConfig.SeparateFeatureName,
+                Desc = "把源文件的视频、音频、字幕、章节、附件分别导出为独立文件：\r\n" +
+                       "视频、音频、字幕、章节、附件均可勾选，一次分离全部输出。\r\n\r\n" +
+                       "视频为 stream copy 无损直出；音频可选 copy / AAC / MP3、码率与采样率；\r\n" +
+                       "章节导出为 txt 与 ffmeta 两个文件；默认输出到 <源目录>\\FFoutput\\。",
+                CreateForm = delegate { return new SeparateForm(); }
+            });
 
             // ---- 左侧：功能按钮 ----
+            // 左侧功能组：两列按钮（每列 2 个按钮宽、组宽 400），按钮文字不换行；后续新增功能自动排到下一行
             var gbFunc = new GroupBox();
             gbFunc.Text = "功能";
             gbFunc.Location = new Point(16, 16);
-            gbFunc.Size = new Size(214, 364);
+            gbFunc.Size = new Size(400, 424);
             Controls.Add(gbFunc);
 
+            // 两列三行等距铺满组内：左右边距 32、列距 24、行距 58、上下边距 40
+            const int btnW = 156, btnH = 76, gapX = 24, gapY = 58, padX = 32, padY = 40;
+            int perRow = 2;
             for (int i = 0; i < _features.Count; i++)
             {
                 int idx = i;
                 var b = new Button();
                 b.Text = _features[i].Name;
-                b.Location = new Point(18, 34 + i * 68);
-                b.Size = new Size(178, 56);
+                int col = i % perRow;
+                int row = i / perRow;
+                b.Location = new Point(padX + col * (btnW + gapX), padY + row * (btnH + gapY));
+                b.Size = new Size(btnW, btnH);
                 b.Click += delegate { SelectFeature(idx); };
                 gbFunc.Controls.Add(b);
                 _featureButtons.Add(b);
@@ -148,8 +182,8 @@ namespace FixVideoTimeLine
             // ---- 右侧：说明 + 启动 ----
             var gbDesc = new GroupBox();
             gbDesc.Text = "说明";
-            gbDesc.Location = new Point(244, 16);
-            gbDesc.Size = new Size(440, 364);
+            gbDesc.Location = new Point(430, 16);
+            gbDesc.Size = new Size(354, 424);
             Controls.Add(gbDesc);
 
             _lblName = new Label();
@@ -164,8 +198,8 @@ namespace FixVideoTimeLine
             _lblDesc.AutoSize = false;      // 固定大小 + 自动换行，防止文字冲出窗口
             _lblDesc.Font = _descFont;
             _lblDesc.Location = new Point(18, 68);
-            // 底边 302，与下方「启动」按钮（顶边 312）留出间距，避免说明文字遮挡按钮上边框
-            _lblDesc.Size = new Size(404, 234);
+            // 底边 362，与下方「启动」按钮（顶边 372）留出间距，避免说明文字遮挡按钮上边框
+            _lblDesc.Size = new Size(318, 294);
             _lblDesc.BackColor = Color.Transparent;
             _lblDesc.ForeColor = Color.FromArgb(0x44, 0x44, 0x41);
             gbDesc.Controls.Add(_lblDesc);
@@ -173,7 +207,7 @@ namespace FixVideoTimeLine
             _btnStart = new Button();
             _btnStart.Text = "启动";
             _btnStart.Font = _btnFont;
-            _btnStart.Location = new Point(324, 312);
+            _btnStart.Location = new Point(244, 372);
             _btnStart.Size = new Size(100, 40);
             _btnStart.Click += delegate { OnStartFeature(); };
             _btnStart.Enabled = false;
@@ -183,15 +217,17 @@ namespace FixVideoTimeLine
 
             // ---- 底部状态栏：只显示一行文本，超出不换行、水平滚动；后续所有启动页状态提示都走这里 ----
             _statusBar = new Panel();
-            _statusBar.Location = new Point(0, 388);
-            _statusBar.Size = new Size(700, 32);
+            _statusBar.Location = new Point(0, 428);
+            _statusBar.Size = new Size(800, 36);
             _statusBar.BackColor = Color.FromArgb(0xF2, 0xF2, 0xF2);
             _statusBar.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom;
             _statusBar.Paint += delegate(object s, PaintEventArgs pe)
             {
                 using (var pen = new Pen(Color.FromArgb(0xD0, 0xD0, 0xD0)))
                 {
-                    pe.Graphics.DrawLine(pen, 0, 0, _statusBar.Width, 0);
+                    // 顶线左右端与上方「功能」「说明」组的左右边界（各缩进 16）对齐
+                    int inset = _statusBar.LogicalToDeviceUnits(16);
+                    pe.Graphics.DrawLine(pen, inset, 0, _statusBar.Width - inset, 0);
                 }
             };
             Controls.Add(_statusBar);
@@ -200,8 +236,8 @@ namespace FixVideoTimeLine
             _lblStatus.AutoSize = false;
             _lblStatus.AutoEllipsis = false;
             _lblStatus.UseMnemonic = false;
-            _lblStatus.Location = new Point(8, 6);
-            _lblStatus.Size = new Size(684, 20);
+            _lblStatus.Location = new Point(16, 8);
+            _lblStatus.Size = new Size(768, 22);
             _lblStatus.Font = _uiFont;
             _lblStatus.ForeColor = Color.FromArgb(0x55, 0x55, 0x55);
             _lblStatus.TextAlign = ContentAlignment.MiddleLeft;
@@ -214,6 +250,7 @@ namespace FixVideoTimeLine
             _statusTimer.Interval = 50;
             _statusTimer.Tick += delegate { ScrollStatusTick(); };
 
+            DpiScaling.Apply(this);
             SelectFeature(0);
             SetStatus("正在检查 FFmpeg…", Color.FromArgb(0x55, 0x55, 0x55));
         }
@@ -228,12 +265,15 @@ namespace FixVideoTimeLine
             UpdateStatusDisplay();
         }
 
-        private const int StatusPadLeft = 8;
+        private const int StatusPadLeft = 16;
+
+        private int StatusPad { get { return _statusBar.LogicalToDeviceUnits(StatusPadLeft); } }
 
         private void UpdateStatusDisplay()
         {
             if (_lblStatus == null) return;
-            int available = _statusBar.ClientSize.Width - StatusPadLeft * 2;
+            int pad = StatusPad;
+            int available = _statusBar.ClientSize.Width - pad * 2;
             string oneLine = _statusText.Replace("\r", "").Replace("\n", " ");
             int textWidth = TextRenderer.MeasureText(oneLine, _lblStatus.Font).Width;
             if (textWidth <= available)
@@ -242,15 +282,16 @@ namespace FixVideoTimeLine
                 _statusTimer.Stop();
                 _statusOffset = 0;
                 _lblStatus.Text = oneLine;
-                _lblStatus.Left = StatusPadLeft;
+                _lblStatus.Left = pad;
                 _lblStatus.Width = available;
                 return;
             }
             // 放不下：标签宽度设为整段文本宽（不换行），由状态栏裁剪，靠左移实现水平滚动
             _lblStatus.Text = oneLine + "        ";
-            _lblStatus.Width = TextRenderer.MeasureText(_lblStatus.Text, _lblStatus.Font).Width + 8;
+            _lblStatus.Width = TextRenderer.MeasureText(_lblStatus.Text, _lblStatus.Font).Width
+                + _statusBar.LogicalToDeviceUnits(8);
             _statusOffset = 0;
-            _lblStatus.Left = StatusPadLeft;
+            _lblStatus.Left = pad;
             if (!_statusTimer.Enabled) _statusTimer.Start();
             ScrollStatusTick();
         }
@@ -258,16 +299,17 @@ namespace FixVideoTimeLine
         private void ScrollStatusTick()
         {
             if (_lblStatus == null) return;
-            int available = _statusBar.ClientSize.Width - StatusPadLeft * 2;
+            int pad = StatusPad;
+            int available = _statusBar.ClientSize.Width - pad * 2;
             int fullWidth = _lblStatus.Width;
             if (fullWidth <= available)
             {
                 _statusTimer.Stop();
                 return;
             }
-            _statusOffset += 2;
+            _statusOffset += _statusBar.LogicalToDeviceUnits(2);
             if (_statusOffset >= fullWidth) _statusOffset = 0;
-            _lblStatus.Left = StatusPadLeft - _statusOffset;
+            _lblStatus.Left = pad - _statusOffset;
         }
 
         private void Post(Action a)
@@ -275,6 +317,18 @@ namespace FixVideoTimeLine
             if (a == null) return;
             if (IsDisposed || Disposing || !IsHandleCreated) return;
             try { BeginInvoke(a); } catch { }
+        }
+
+        /// <summary>启动页打开时后台清理超过 72 小时的缓存与临时文件（不阻塞界面，失败忽略）。</summary>
+        private void StartExpiredCleanup()
+        {
+            var th = new Thread(delegate()
+            {
+                try { MergeCache.CleanupExpired(DateTime.UtcNow, AppConfig.CacheMaxAgeHours); }
+                catch { }
+            });
+            th.IsBackground = true;
+            th.Start();
         }
 
         /// <summary>启动时检查 FFmpeg：已存在直接就绪，缺失则后台自动下载（不阻塞界面）。</summary>

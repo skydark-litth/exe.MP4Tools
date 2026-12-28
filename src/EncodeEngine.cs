@@ -177,6 +177,23 @@ namespace FixVideoTimeLine
                     foreach (KeyValuePair<string, object> kv in ftags)
                         info.FormatTags[kv.Key] = StrVal(kv.Value);
             }
+            // 章节明细（起始/结束/标题），供章节导出使用
+            object chaptersRaw = DictGet(root, "chapters");
+            var chList = chaptersRaw as System.Collections.IEnumerable;
+            if (chList != null && !(chaptersRaw is string))
+            {
+                foreach (object cho in chList)
+                {
+                    var chd = cho as Dictionary<string, object>;
+                    if (chd == null) continue;
+                    var chInfo = new ChapterInfo();
+                    chInfo.StartSeconds = DoubleVal(DictGet(chd, "start_time"));
+                    chInfo.EndSeconds = DoubleVal(DictGet(chd, "end_time"));
+                    var ctags = DictGet(chd, "tags") as Dictionary<string, object>;
+                    if (ctags != null) chInfo.Title = StrVal(DictGet(ctags, "title"));
+                    info.Chapters.Add(chInfo);
+                }
+            }
             object chaptersObj = DictGet(root, "chapters");
             System.Collections.IEnumerable chapters = chaptersObj as System.Collections.IEnumerable;
             if (chapters != null && !(chaptersObj is string))

@@ -2,11 +2,10 @@
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
   <assemblyIdentity version="1.0.0.0" name="FixVideoTimeLine.app" type="win32" />
 
-  <!-- 声明为 PerMonitorV2 感知，避免高分屏下界面模糊 -->
+  <!-- DPI 感知由 App.config 的 System.Windows.Forms.ApplicationConfigurationSection 配置；
+       此处只声明长路径支持，避免 manifest 的 DPI 声明覆盖 app.config -->
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
-      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
-      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
       <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
     </windowsSettings>
   </application>

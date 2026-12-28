@@ -31,7 +31,7 @@ namespace FixVideoTimeLine
             int h;
             try { h = TextRenderer.MeasureText("国Ag", font).Height; }
             catch { h = font.Height; }
-            _lineHeight = Math.Max(12, h);
+            _lineHeight = Math.Max(_bar.LogicalToDeviceUnits(12), h);
 
             _bar.HandleCreated += delegate { AssignHandle(_bar.Handle); };
             if (_bar.IsHandleCreated) AssignHandle(_bar.Handle);
@@ -42,7 +42,11 @@ namespace FixVideoTimeLine
         {
             get
             {
-                try { return Math.Max(40, _bar.ClientSize.Width - 16); }
+                try
+                {
+                    return Math.Max(_bar.LogicalToDeviceUnits(40),
+                        _bar.ClientSize.Width - _bar.LogicalToDeviceUnits(8) * 2);
+                }
                 catch { return 40; }
             }
         }
@@ -85,12 +89,20 @@ namespace FixVideoTimeLine
                 {
                     int w = _bar.ClientSize.Width;
                     int h = _bar.ClientSize.Height;
+                    bool has1 = !string.IsNullOrEmpty(_show1);
+                    bool has2 = !string.IsNullOrEmpty(_show2);
+                    if (has1 && !has2)
+                    {
+                        // 仅一行文字：在整条高度内垂直居中
+                        DrawLine(g, _show1, 0, w, h);
+                        return;
+                    }
                     int lineH = _lineHeight;
                     if (lineH * 2 > h) lineH = h / 2;            // 进度条过矮时压缩
                     int y1 = (h - lineH * 2) / 2;
 
-                    if (!string.IsNullOrEmpty(_show1)) DrawLine(g, _show1, y1, w, lineH);
-                    if (!string.IsNullOrEmpty(_show2)) DrawLine(g, _show2, y1 + lineH, w, lineH);
+                    if (has1) DrawLine(g, _show1, y1, w, lineH);
+                    if (has2) DrawLine(g, _show2, y1 + lineH, w, lineH);
                 }
             }
             catch { }

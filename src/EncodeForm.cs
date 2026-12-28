@@ -91,6 +91,7 @@ namespace FixVideoTimeLine
         private Label _lblBanner;
         private Button _btnSaveEdit, _btnCancelEdit;
         private ProgressBar _pgTotal;
+        private ProgressBarSkin _pgTotalSkin;
         private Label _lblSlots;
         private RichTextBox _txtLog;
         private System.Windows.Forms.Timer _slotTimer;
@@ -113,6 +114,8 @@ namespace FixVideoTimeLine
         private DataGridView _dgvAudio;
         private Button _btnAddExtAudio, _btnRemoveAudio;
         private Label _lblAudioHint;
+        private ComboBox _cmbAudioCodec, _cmbAudioBitrate, _cmbAudioSampleRate;
+        private Label _lblAudioUniformNote;
 
         // 字幕页
         private ComboBox _cmbSubMode, _cmbBurnSource, _cmbBurnEmbedded, _cmbAlign;
@@ -139,13 +142,20 @@ namespace FixVideoTimeLine
         private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
 
         private readonly List<TrimRequest> _pendingTrimRequests;
+        private readonly List<CropRequest> _pendingCropRequests;
 
-        public EncodeForm() : this(null) { }
+        public EncodeForm() : this((List<TrimRequest>)null) { }
 
         /// <summary>由「视频截取」窗口精确重编码交接调用：窗口载入后把区间作为未开始任务加入队列（不自动开始）。</summary>
-        public EncodeForm(List<TrimRequest> trimRequests)
+        public EncodeForm(List<TrimRequest> trimRequests) : this(trimRequests, null) { }
+
+        /// <summary>由「视频裁切」窗口交接调用：窗口载入后把画面裁切区域作为未开始任务加入队列（不自动开始）。</summary>
+        public EncodeForm(List<CropRequest> cropRequests) : this(null, cropRequests) { }
+
+        private EncodeForm(List<TrimRequest> trimRequests, List<CropRequest> cropRequests)
         {
             _pendingTrimRequests = trimRequests;
+            _pendingCropRequests = cropRequests;
             Icon = AppIcon.Load();
             _configPath = Path.Combine(AppConfig.Root, AppConfig.EncodeConfigFile);
             _queuePath = Path.Combine(AppConfig.Root, AppConfig.QueueFile);
@@ -194,12 +204,16 @@ namespace FixVideoTimeLine
         private void InitializeUi()
         {
             Text = AppConfig.EncodeFeatureName + "  v" + AppConfig.AppVer;
+            // 屏幕工作区是物理像素：先按当前 DPI 换算为逻辑像素，再限制初始尺寸，避免缩放后窗口高出屏幕
+            float dpiFactor = DeviceDpi <= 0 ? 1f : DeviceDpi / 96f;
             Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+            int logicalW = wa.Width > 0 ? (int)Math.Floor(wa.Width / dpiFactor) : 0;
+            int logicalH = wa.Height > 0 ? (int)Math.Floor(wa.Height / dpiFactor) : 0;
             int cw = 1280, ch = 880;
-            if (wa.Width > 0) cw = Math.Min(cw, Math.Max(1000, wa.Width - 24));
-            if (wa.Height > 0) ch = Math.Min(ch, Math.Max(680, wa.Height - 70));
+            if (logicalW > 0) cw = Math.Min(cw, Math.Max(1000, logicalW - 24));
+            if (logicalH > 0) ch = Math.Min(ch, Math.Max(726, logicalH - 64));
             ClientSize = new Size(cw, ch);
-            MinimumSize = new Size(1032, 720);
+            MinimumSize = new Size(Math.Min(1032, cw), Math.Min(720, ch));
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Microsoft YaHei UI", 9f);
             _boldFont = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
@@ -245,6 +259,9 @@ namespace FixVideoTimeLine
             // 整个窗体（任意位置，含子控件）都接受文件/文件夹拖入（须在全部控件建好后挂接）
             EnableWholeWindowDrop();
             LayoutTableHeaders();
+            DpiScaling.Apply(this);
+            LayoutActionBar();
+            LayoutTableHeaders();
             // 跨不同 DPI 显示器移动/缩放后重算表头高度与列宽
             DpiChanged += delegate
             {
@@ -253,7 +270,9 @@ namespace FixVideoTimeLine
                 {
                     BeginInvoke((MethodInvoker)delegate
                     {
-                        if (!IsDisposed && !Disposing) LayoutTableHeaders();
+                        if (IsDisposed || Disposing) return;
+                        LayoutActionBar();
+                        LayoutTableHeaders();
                     });
                 }
                 catch { }
@@ -545,13 +564,14 @@ namespace FixVideoTimeLine
             string text = _lblVideoNote.Text ?? "";
             Size measured = TextRenderer.MeasureText(text, _lblVideoNote.Font,
                 new Size(_lblVideoNote.Width, 0), TextFormatFlags.WordBreak | TextFormatFlags.NoPadding);
-            int h = measured.Height + 4;
-            if (h < 24) h = 24;
-            int maxBottom = parent.ClientSize.Height - 4;
+            int h = measured.Height + DpiScaling.S(parent, 4);
+            if (h < DpiScaling.S(parent, 24)) h = DpiScaling.S(parent, 24);
+            int maxBottom = parent.ClientSize.Height - DpiScaling.S(parent, 4);
             int y = _lblVideoNote.Top;
-            if (y + h > maxBottom) y = Math.Max(356, maxBottom - h);
-            _lblVideoNote.Location = new Point(16, y);
-            _lblVideoNote.Size = new Size(_lblVideoNote.Width, Math.Max(24, Math.Min(h, maxBottom - y)));
+            if (y + h > maxBottom) y = Math.Max(DpiScaling.S(parent, 356), maxBottom - h);
+            _lblVideoNote.Location = new Point(DpiScaling.S(parent, 16), y);
+            _lblVideoNote.Size = new Size(_lblVideoNote.Width,
+                Math.Max(DpiScaling.S(parent, 24), Math.Min(h, maxBottom - y)));
         }
 
         private void BuildAudioTab(TabPage p)
@@ -574,16 +594,44 @@ namespace FixVideoTimeLine
             _dgvAudio.CellValueChanged += delegate(object s, DataGridViewCellEventArgs e)
             {
                 if (_uiLoading || e.RowIndex < 0) return;
-                if (e.ColumnIndex == 0 || e.ColumnIndex == 2) OnAudioGridChanged();
+                if (e.ColumnIndex == 0 || e.ColumnIndex == 5) OnAudioGridChanged();
             };
             _dgvAudio.DataError += delegate(object s, DataGridViewDataErrorEventArgs e) { e.ThrowException = false; };
             p.Controls.Add(_dgvAudio);
 
-            _btnAddExtAudio = MakeButton("添加外部音轨…", 16, 362, 170, 34, p);
+            _btnAddExtAudio = MakeButton("添加外部音轨…", 16, 352, 160, 34, p);
             _btnAddExtAudio.Click += delegate { OnAddExternalAudio(); };
-            _btnRemoveAudio = MakeButton("移除选中音轨", 200, 362, 140, 34, p);
+            _btnRemoveAudio = MakeButton("移除选中音轨", 182, 352, 132, 34, p);
             _btnRemoveAudio.Click += delegate { OnRemoveAudio(); };
-            MakeLabel("正数 = 延后，负数 = 提前；单位：秒；码率/采样率可下拉选择或直接输入", 358, 366, 478, 26, p);
+            // 统一音频设置行（1 号红框设置项移至按钮下方一行）；所有音轨编码统一采用此设置
+            MakeLabel("统一音频编码：", 16, 394, 104, 26, p);
+            _cmbAudioCodec = new ComboBox();
+            _cmbAudioCodec.DropDownStyle = ComboBoxStyle.DropDownList;
+            _cmbAudioCodec.Location = new Point(124, 394);
+            _cmbAudioCodec.Size = new Size(90, 26);
+            _cmbAudioCodec.Items.Add("copy"); _cmbAudioCodec.Items.Add("AAC"); _cmbAudioCodec.Items.Add("MP3");
+            _cmbAudioCodec.SelectedIndexChanged += delegate { OnUniformAudioChanged(); };
+            p.Controls.Add(_cmbAudioCodec);
+            MakeLabel("码率：", 222, 394, 44, 26, p);
+            _cmbAudioBitrate = new ComboBox();
+            _cmbAudioBitrate.DropDownStyle = ComboBoxStyle.DropDown;
+            _cmbAudioBitrate.Location = new Point(270, 394);
+            _cmbAudioBitrate.Size = new Size(86, 26);
+            string[] brs = EncodePlanner.AudioBitratePresetLabels();
+            for (int i = 0; i < brs.Length; i++) _cmbAudioBitrate.Items.Add(brs[i]);
+            _cmbAudioBitrate.TextChanged += delegate { OnUniformAudioChanged(); };
+            p.Controls.Add(_cmbAudioBitrate);
+            MakeLabel("采样率：", 364, 394, 56, 26, p);
+            _cmbAudioSampleRate = new ComboBox();
+            _cmbAudioSampleRate.DropDownStyle = ComboBoxStyle.DropDown;
+            _cmbAudioSampleRate.Location = new Point(424, 394);
+            _cmbAudioSampleRate.Size = new Size(96, 26);
+            string[] srs = EncodePlanner.SampleRatePresetLabels();
+            for (int i = 0; i < srs.Length; i++) _cmbAudioSampleRate.Items.Add(srs[i]);
+            _cmbAudioSampleRate.TextChanged += delegate { OnUniformAudioChanged(); };
+            p.Controls.Add(_cmbAudioSampleRate);
+            _lblAudioUniformNote = MakeLabel("", 528, 394, 308, 26, p);
+            _lblAudioUniformNote.ForeColor = Color.FromArgb(0x66, 0x66, 0x66);
         }
 
         private DataGridView MakeAudioGrid()
@@ -603,17 +651,14 @@ namespace FixVideoTimeLine
             c0.HeaderText = "保留"; c0.Width = 52;
             var c1 = new DataGridViewTextBoxColumn();
             c1.HeaderText = "来源"; c1.Width = 292; c1.ReadOnly = true;
-            var c2 = new DataGridViewComboBoxColumn();
-            c2.HeaderText = "编码"; c2.Width = 88;
-            c2.Items.Add("copy"); c2.Items.Add("AAC"); c2.Items.Add("MP3");
-            var c3 = new ComboEntryColumn();
-            c3.Options = EncodePlanner.AudioBitratePresetLabels();
-            c3.HeaderText = "码率kbps"; c3.Width = 92;
-            var c4 = new ComboEntryColumn();
-            c4.Options = EncodePlanner.SampleRatePresetLabels();
-            c4.HeaderText = "采样率Hz"; c4.Width = 96;
+            var c2 = new DataGridViewTextBoxColumn();
+            c2.HeaderText = "原始编码"; c2.Width = 88; c2.ReadOnly = true;
+            var c3 = new DataGridViewTextBoxColumn();
+            c3.HeaderText = "原始码率"; c3.Width = 92; c3.ReadOnly = true;
+            var c4 = new DataGridViewTextBoxColumn();
+            c4.HeaderText = "原始采样率"; c4.Width = 96; c4.ReadOnly = true;
             var c5 = new DataGridViewTextBoxColumn();
-            c5.HeaderText = "提前/延后(秒)"; c5.Width = 132;
+            c5.HeaderText = "负数提前/正数延后(秒)"; c5.Width = 150;
             var c6 = new DataGridViewTextBoxColumn();
             c6.HeaderText = "备注"; c6.Width = 130; c6.ReadOnly = true;
             g.Columns.Add(c0); g.Columns.Add(c1); g.Columns.Add(c2); g.Columns.Add(c3);
@@ -1016,6 +1061,8 @@ namespace FixVideoTimeLine
             if (_btnSaveQueue != null) _btnSaveQueue.Enabled = !_preparing && !_busyIo;
             if (_btnLoadQueue != null) _btnLoadQueue.Enabled = !busy;
             if (_btnClearQueue != null) _btnClearQueue.Enabled = !busy && _queue.Count > 0;
+            // 正在编辑队列任务时不允许开始编码（须先保存或取消编辑）
+            if (_btnStart != null) _btnStart.Enabled = !_running && !_preparing && !_editing;
         }
 
         private void BuildWorkPanel()
@@ -1028,11 +1075,14 @@ namespace FixVideoTimeLine
 
             _pgTotal = new ProgressBar();
             _pgTotal.Location = new Point(14, 24);
-            _pgTotal.Size = new Size(w - 28, 22);
+            _pgTotal.Size = new Size(w - 28, 26);
             _pgTotal.Minimum = 0;
             _pgTotal.Maximum = 100;
             _pgTotal.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             g.Controls.Add(_pgTotal);
+            // 进度条统一风格：文字绘制在条形内部
+            _pgTotalSkin = new ProgressBarSkin(_pgTotal, _monoFont);
+            _pgTotalSkin.SetText("总进度：0%", null);
 
             _lblSlots = new Label();
             _lblSlots.Location = new Point(14, 54);
@@ -1141,41 +1191,41 @@ namespace FixVideoTimeLine
         private void LayoutActionBar()
         {
             if (_actionBar == null || _btnAddQueue == null) return;
-            int right = _actionBar.ClientSize.Width - 8;
-            int gap = 8;
+            int right = _actionBar.ClientSize.Width - DpiScaling.S(_actionBar, 8);
+            int gap = DpiScaling.S(_actionBar, 8);
             int x = right;
             if (_btnCancelEdit.Visible)
             {
                 x -= _btnCancelEdit.Width;
-                _btnCancelEdit.Location = new Point(x, 7);
+                _btnCancelEdit.Location = new Point(x, DpiScaling.S(_actionBar, 7));
                 x -= gap;
             }
             if (_btnSaveEdit.Visible)
             {
                 x -= _btnSaveEdit.Width;
-                _btnSaveEdit.Location = new Point(x, 7);
+                _btnSaveEdit.Location = new Point(x, DpiScaling.S(_actionBar, 7));
                 x -= gap;
             }
             // 右侧按钮组：停止编码 ← 开始编码 ← 并发数 ← 加入队列
             x -= _btnStop.Width;
-            _btnStop.Location = new Point(x, 6);
+            _btnStop.Location = new Point(x, DpiScaling.S(_actionBar, 6));
             x -= gap;
             x -= _btnStart.Width;
-            _btnStart.Location = new Point(x, 6);
-            x -= 14;
+            _btnStart.Location = new Point(x, DpiScaling.S(_actionBar, 6));
+            x -= DpiScaling.S(_actionBar, 14);
             x -= _cmbConcurrency.Width;
-            _cmbConcurrency.Location = new Point(x, 10);
-            x -= 4;
+            _cmbConcurrency.Location = new Point(x, DpiScaling.S(_actionBar, 10));
+            x -= DpiScaling.S(_actionBar, 4);
             x -= _lblConc.Width;
-            _lblConc.Location = new Point(x, 9);
-            x -= 10;
+            _lblConc.Location = new Point(x, DpiScaling.S(_actionBar, 9));
+            x -= DpiScaling.S(_actionBar, 10);
             x -= _btnAddQueue.Width;
-            _btnAddQueue.Location = new Point(x, 6);
-            int bannerX = 10;
-            int bannerW = x - 10 - bannerX;
-            if (bannerW < 60) bannerW = 60;
-            _lblBanner.Location = new Point(bannerX, 6);
-            _lblBanner.Size = new Size(bannerW, 34);
+            _btnAddQueue.Location = new Point(x, DpiScaling.S(_actionBar, 6));
+            int bannerX = DpiScaling.S(_actionBar, 10);
+            int bannerW = x - DpiScaling.S(_actionBar, 10) - bannerX;
+            if (bannerW < DpiScaling.S(_actionBar, 60)) bannerW = DpiScaling.S(_actionBar, 60);
+            _lblBanner.Location = new Point(bannerX, DpiScaling.S(_actionBar, 6));
+            _lblBanner.Size = new Size(bannerW, DpiScaling.S(_actionBar, 34));
         }
 
         // ---------- 表头尺寸自适应（保证任何 DPI 下各列表表头文字都完整显示） ----------
@@ -1193,14 +1243,14 @@ namespace FixVideoTimeLine
             if (_dgvAudio != null && _dgvAudio.Columns.Count >= 7)
             {
                 Font hf = _dgvAudio.ColumnHeadersDefaultCellStyle.Font ?? _dgvAudio.Font;
-                int avail = _dgvAudio.ClientSize.Width - 2 - SystemInformation.VerticalScrollBarWidth;
-                int w0 = Math.Max(52, HeaderTextWidth(hf, _dgvAudio.Columns[0].HeaderText) + 18);
-                int w2 = Math.Max(84, HeaderTextWidth(hf, _dgvAudio.Columns[2].HeaderText) + 24);
-                int w3 = Math.Max(92, HeaderTextWidth(hf, _dgvAudio.Columns[3].HeaderText) + 18);
-                int w4 = Math.Max(96, HeaderTextWidth(hf, _dgvAudio.Columns[4].HeaderText) + 18);
-                int w5 = Math.Max(132, HeaderTextWidth(hf, _dgvAudio.Columns[5].HeaderText) + 18);
+                int avail = _dgvAudio.ClientSize.Width - DpiScaling.S(_dgvAudio, 2) - SystemInformation.VerticalScrollBarWidth;
+                int w0 = Math.Max(DpiScaling.S(_dgvAudio, 52), HeaderTextWidth(hf, _dgvAudio.Columns[0].HeaderText) + DpiScaling.S(_dgvAudio, 18));
+                int w2 = Math.Max(DpiScaling.S(_dgvAudio, 84), HeaderTextWidth(hf, _dgvAudio.Columns[2].HeaderText) + DpiScaling.S(_dgvAudio, 24));
+                int w3 = Math.Max(DpiScaling.S(_dgvAudio, 92), HeaderTextWidth(hf, _dgvAudio.Columns[3].HeaderText) + DpiScaling.S(_dgvAudio, 18));
+                int w4 = Math.Max(DpiScaling.S(_dgvAudio, 96), HeaderTextWidth(hf, _dgvAudio.Columns[4].HeaderText) + DpiScaling.S(_dgvAudio, 18));
+                int w5 = Math.Max(DpiScaling.S(_dgvAudio, 150), HeaderTextWidth(hf, _dgvAudio.Columns[5].HeaderText) + DpiScaling.S(_dgvAudio, 18));
                 int remain = avail - (w0 + w2 + w3 + w4 + w5);
-                if (remain < 200) remain = 200;
+                if (remain < DpiScaling.S(_dgvAudio, 200)) remain = DpiScaling.S(_dgvAudio, 200);
                 int w1 = (int)Math.Round(remain * 0.62);
                 int w6 = remain - w1;
                 _dgvAudio.Columns[0].Width = w0;
@@ -1214,12 +1264,12 @@ namespace FixVideoTimeLine
             if (_dgvSoft != null && _dgvSoft.Columns.Count >= 5)
             {
                 Font hf = _dgvSoft.ColumnHeadersDefaultCellStyle.Font ?? _dgvSoft.Font;
-                int avail = _dgvSoft.ClientSize.Width - 2 - SystemInformation.VerticalScrollBarWidth;
-                int w0 = Math.Max(56, HeaderTextWidth(hf, _dgvSoft.Columns[0].HeaderText) + 26);
-                int w2 = Math.Max(78, HeaderTextWidth(hf, _dgvSoft.Columns[2].HeaderText) + 26);
-                int w3 = Math.Max(144, HeaderTextWidth(hf, _dgvSoft.Columns[3].HeaderText) + 26);
+                int avail = _dgvSoft.ClientSize.Width - DpiScaling.S(_dgvSoft, 2) - SystemInformation.VerticalScrollBarWidth;
+                int w0 = Math.Max(DpiScaling.S(_dgvSoft, 56), HeaderTextWidth(hf, _dgvSoft.Columns[0].HeaderText) + DpiScaling.S(_dgvSoft, 26));
+                int w2 = Math.Max(DpiScaling.S(_dgvSoft, 78), HeaderTextWidth(hf, _dgvSoft.Columns[2].HeaderText) + DpiScaling.S(_dgvSoft, 26));
+                int w3 = Math.Max(DpiScaling.S(_dgvSoft, 144), HeaderTextWidth(hf, _dgvSoft.Columns[3].HeaderText) + DpiScaling.S(_dgvSoft, 26));
                 int remain = avail - (w0 + w2 + w3);
-                if (remain < 180) remain = 180;
+                if (remain < DpiScaling.S(_dgvSoft, 180)) remain = DpiScaling.S(_dgvSoft, 180);
                 int w1 = (int)Math.Round(remain * 0.55);
                 int w4 = remain - w1;
                 _dgvSoft.Columns[0].Width = w0;
@@ -1235,9 +1285,9 @@ namespace FixVideoTimeLine
         {
             if (g == null) return;
             Font hf = g.ColumnHeadersDefaultCellStyle.Font ?? g.Font;
-            int h = TextRenderer.MeasureText("测试Ag", hf).Height + 14;
+            int h = TextRenderer.MeasureText("测试Ag", hf).Height + DpiScaling.S(g, 14);
             g.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
-            g.ColumnHeadersHeight = Math.Max(30, h);
+            g.ColumnHeadersHeight = Math.Max(DpiScaling.S(g, 30), h);
             g.ColumnHeadersDefaultCellStyle.WrapMode = DataGridViewTriState.False;
         }
 
@@ -1245,13 +1295,14 @@ namespace FixVideoTimeLine
         {
             if (_lvQueue == null || _lvQueue.Columns.Count < 4) return;
             Font f = _lvQueue.Font;
-            int avail = _lvQueue.ClientSize.Width - 4 - SystemInformation.VerticalScrollBarWidth;
-            int w0 = Math.Max(40, HeaderTextWidth(f, _lvQueue.Columns[0].Text) + 22);
+            int avail = _lvQueue.ClientSize.Width - DpiScaling.S(_lvQueue, 4) - SystemInformation.VerticalScrollBarWidth;
+            int w0 = Math.Max(DpiScaling.S(_lvQueue, 40), HeaderTextWidth(f, _lvQueue.Columns[0].Text) + DpiScaling.S(_lvQueue, 22));
             // 状态列要能放下「完成 +100.0%」这类带体积变化的结果
-            int w3 = Math.Max(104, Math.Max(HeaderTextWidth(f, _lvQueue.Columns[3].Text) + 22,
-                Math.Max(HeaderTextWidth(f, "完成 +100.0%"), HeaderTextWidth(f, "编码中 100%")) + 20));
+            int w3 = Math.Max(DpiScaling.S(_lvQueue, 104), Math.Max(
+                HeaderTextWidth(f, _lvQueue.Columns[3].Text) + DpiScaling.S(_lvQueue, 22),
+                Math.Max(HeaderTextWidth(f, "完成 +100.0%"), HeaderTextWidth(f, "编码中 100%")) + DpiScaling.S(_lvQueue, 20)));
             int rest = avail - w0 - w3;
-            if (rest < 160) rest = 160;
+            if (rest < DpiScaling.S(_lvQueue, 160)) rest = DpiScaling.S(_lvQueue, 160);
             int w1 = (int)Math.Round(rest * 0.52);
             int w2 = rest - w1;
             _lvQueue.Columns[0].Width = w0;
@@ -1314,13 +1365,150 @@ namespace FixVideoTimeLine
                 : "FFmpeg：" + _ffmpeg;
             AppendLogLine(Color.FromArgb(0x55, 0x55, 0x55), ffNote);
             if (!string.IsNullOrEmpty(_ffmpeg)) StartHardwareProbeAsync();
-            if (_pendingTrimRequests != null && _pendingTrimRequests.Count > 0)
+            if (_pendingCropRequests != null && _pendingCropRequests.Count > 0)
+            {
+                // 裁切交接：初始定位到「视频」页，锁定「文件」页不响应用户操作
+                SetFileTabEnabled(false);
+                if (_tabs != null) _tabs.SelectedIndex = 1;
+                AcceptCropRequests(_pendingCropRequests);
+            }
+            else if (_pendingTrimRequests != null && _pendingTrimRequests.Count > 0)
             {
                 // 精确交接：初始定位到「视频」页，锁定「文件」页不响应用户操作（参数由视频/音频/字幕页调整）
                 SetFileTabEnabled(false);
                 if (_tabs != null) _tabs.SelectedIndex = 1;
                 AcceptTrimRequests(_pendingTrimRequests);
             }
+        }
+
+        /// <summary>
+        /// 接收「视频裁切」交接：按当前配置为裁切区域创建任务（不缩放，裁切决定输出分辨率），
+        /// 作为未开始任务加入队列，不自动开始。
+        /// </summary>
+        private void AcceptCropRequests(List<CropRequest> requests)
+        {
+            if (requests == null || requests.Count == 0) return;
+            var reqs = new List<CropRequest>();
+            for (int i = 0; i < requests.Count; i++)
+                if (requests[i] != null && !string.IsNullOrEmpty(requests[i].SourcePath)) reqs.Add(requests[i].Clone());
+            if (reqs.Count == 0) return;
+            string ff = EnsureFfmpegForProbe();
+            if (string.IsNullOrEmpty(ff) || !File.Exists(ff))
+            {
+                SetFileTabEnabled(true);
+                AppendLogLine(Color.FromArgb(0xC0, 0x30, 0x30), "FFmpeg 未就绪，无法接收裁切区域。");
+                MessageBox.Show(this, "FFmpeg 尚未就绪，无法接收裁切区域。", AppConfig.EncodeFeatureName);
+                return;
+            }
+            EncodeSettings settingsSnapshot = _settings.Clone();
+            _busyIo = true;
+            UpdateQueueButtons();
+            _ioStop = false;
+            int seq = ++_ioSeq;
+            _lblPendingInfo.ForeColor = Color.FromArgb(0x1F, 0x4E, 0x79);
+            _lblPendingInfo.Text = "正在读取裁切源文件媒体信息…";
+            string probeExe = ff;
+            var th = new Thread(delegate()
+            {
+                var infos = new List<MediaInfo>();
+                Exception err = null;
+                try
+                {
+                    for (int i = 0; i < reqs.Count; i++)
+                    {
+                        if (_ioStop || seq != _ioSeq || _formClosing) break;
+                        MediaInfo info = null;
+                        try { info = MediaProbe.Probe(probeExe, reqs[i].SourcePath); }
+                        catch { info = null; }
+                        infos.Add(info);
+                    }
+                }
+                catch (Exception ex) { err = ex; }
+                Ui(delegate { OnCropRequestsProbed(seq, reqs, infos, settingsSnapshot, err); });
+            });
+            th.IsBackground = true;
+            th.Start();
+        }
+
+        private void OnCropRequestsProbed(int seq, List<CropRequest> reqs, List<MediaInfo> infos,
+            EncodeSettings settingsSnapshot, Exception err)
+        {
+            if (seq != _ioSeq) return;
+            _appending = true;
+            try
+            {
+                _busyIo = false;
+                UpdateQueueButtons();
+                if (_formClosing || IsDisposed || Disposing) return;
+                if (err != null)
+                {
+                    SetFileTabEnabled(true);
+                    AppendLogLine(Color.FromArgb(0xC0, 0x30, 0x30), "接收裁切区域失败：" + err.Message);
+                    return;
+                }
+                var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < _queue.Count; i++)
+                {
+                    string k = EncodePlanner.QueueKey(_queue[i].Task);
+                    if (k.Length > 0) keys.Add(k);
+                }
+                var newItems = new List<QueuedItem>();
+                int failedProbe = 0, dupSkipped = 0;
+                for (int i = 0; i < reqs.Count; i++)
+                {
+                    CropRequest r = reqs[i];
+                    MediaInfo info = i < infos.Count ? infos[i] : null;
+                    if (info == null || !info.Probed) { failedProbe++; continue; }
+                    EncodeTask task = EncodePlanner.CreateTask(r.SourcePath, info, settingsSnapshot.Clone());
+                    // 裁切任务固定按裁切区域分辨率输出，不做缩放（只改任务快照，不改配置组）
+                    task.Settings.ResolutionMode = "original";
+                    task.Settings.CustomWidth = 0;
+                    task.Settings.CustomHeight = 0;
+                    task.CropEnabled = true;
+                    task.CropX = r.X; task.CropY = r.Y; task.CropW = r.W; task.CropH = r.H;
+                    task.TargetPathManual = true;
+                    task.TargetPath = CropPlanner.DefaultTargetPath(r.SourcePath, r.W, r.H,
+                        EncodePlanner.ContainerExtension(task.Settings.Container));
+                    SubtitleMatcher.AutoAttachSubtitles(task);
+                    ApplyRuntimeHardware(task);
+                    EncodePlanner.NormalizeTask(task);
+                    ApplyRuntimeHardware(task);
+                    EncodePlanner.NormalizeTask(task);
+                    if (!task.HasCrop || task.SourceInfo == null || !task.SourceInfo.Probed) { failedProbe++; continue; }
+                    string key = EncodePlanner.QueueKey(task);
+                    if (key.Length == 0 || !keys.Add(key)) { dupSkipped++; continue; }
+                    var qi = new QueuedItem();
+                    qi.Task = task;
+                    qi.State = QueueItemState.NotStarted;
+                    qi.Status = "未开始";
+                    qi.Progress = 0;
+                    newItems.Add(qi);
+                }
+                if (newItems.Count == 0)
+                {
+                    SetFileTabEnabled(true);
+                    AppendLogLine(Color.FromArgb(0xC0, 0x30, 0x30),
+                        "没有可加入队列的裁切区域（媒体信息探测失败、裁切区域无效或已在队列中）。");
+                    return;
+                }
+                int startIdx = _queue.Count;
+                _queue.AddRange(newItems);
+                AppendRunItems(newItems, startIdx);
+                RefreshQueueList();
+                UpdateBanner();
+                AppendLogLine(Color.FromArgb(0x1F, 0x6F, 0x3F),
+                    "已接收裁切区域 " + newItems.Count.ToString(CultureInfo.InvariantCulture) + " 个（未开始，请设置参数后点「开始编码」）");
+                _trimEditIndices.Clear();
+                for (int ti = 0; ti < newItems.Count; ti++) _trimEditIndices.Add(startIdx + ti);
+                BeginTrimEdit(startIdx);
+                if (dupSkipped > 0)
+                    AppendLogLine(Color.FromArgb(0x66, 0x66, 0x66),
+                        "已跳过重复裁切区域：" + dupSkipped.ToString(CultureInfo.InvariantCulture) + " 个");
+                if (failedProbe > 0)
+                    AppendLogLine(Color.FromArgb(0xB0, 0x50, 0x00),
+                        "无法读取媒体信息或裁切区域无效而跳过：" + failedProbe.ToString(CultureInfo.InvariantCulture) + " 个");
+            }
+            finally { _appending = false; }
         }
 
         /// <summary>
@@ -1881,6 +2069,8 @@ namespace FixVideoTimeLine
                 if (!string.IsNullOrEmpty(gp.Warning)) _lblVideoNote.Text += "（" + gp.Warning + "）";
                 _lblVideoNote.Text += "\r\n位深：" + mode;
             }
+            if (activeForPath != null && activeForPath.HasCrop)
+                _lblVideoNote.Text += "\r\n裁切任务按裁切区域分辨率输出，不缩放（分辨率设置已禁用）。";
             FitVideoNoteHeight();
         }
 
@@ -1899,6 +2089,7 @@ namespace FixVideoTimeLine
             }
             finally { _uiLoading = false; }
             _concurrency = _settings.Concurrency;
+            LoadAudioGrid(ActiveTask());
             UpdateWorkSlots();
         }
 
@@ -1953,19 +2144,21 @@ namespace FixVideoTimeLine
         private void RefreshCopyModeUi()
         {
             bool copy = _cmbCodec != null && _cmbCodec.SelectedIndex == 2;
+            EncodeTask active = ActiveTask();
+            bool hasCrop = active != null && active.HasCrop;
             var list = new List<Control>();
             list.Add(_cmbHwMode);
             list.Add(_cmbResolution); list.Add(_chkLockAspect);
             list.Add(_cmbFps); list.Add(_cmbBitrate); list.Add(_cmbPreset);
             list.Add(_cmbDecode); list.Add(_cmbScaleMode); list.Add(_cmbBitDepth);
             for (int i = 0; i < list.Count; i++)
-                if (list[i] != null) list[i].Enabled = !copy;
+                if (list[i] != null) list[i].Enabled = !copy && !(hasCrop && (list[i] == _cmbResolution || list[i] == _chkLockAspect));
             // 硬件编码器下拉另由 RebuildHardwareCombo 管理「有可用项才启用」，copy 时强制禁用
             if (_cmbHardware != null)
                 _cmbHardware.Enabled = !copy && _cmbHwMode != null
                     && _cmbHwMode.SelectedIndex == 1 && _cmbHardware.Items.Count > 0;
-            if (_txtWidth != null) _txtWidth.Enabled = !copy && _cmbResolution.SelectedIndex == 4;
-            if (_txtHeight != null) _txtHeight.Enabled = !copy && _cmbResolution.SelectedIndex == 4;
+            if (_txtWidth != null) _txtWidth.Enabled = !copy && !hasCrop && _cmbResolution.SelectedIndex == 4;
+            if (_txtHeight != null) _txtHeight.Enabled = !copy && !hasCrop && _cmbResolution.SelectedIndex == 4;
             if (_txtFps != null) _txtFps.Enabled = !copy && _cmbFps.SelectedIndex == 6;
         }
 
@@ -2183,6 +2376,7 @@ namespace FixVideoTimeLine
                 if (_draft != null)
                 {
                     _draft.Settings = _settings.Clone();
+                    ApplyUniformAudioToTracks(_draft, _settings.DefaultAudioCodec, _settings.DefaultAudioBitrateKbps, _settings.DefaultAudioSampleRateHz);
                     ApplyRuntimeHardware(_draft);
                     EncodePlanner.NormalizeTask(_draft);
                     RefreshVideoDerivedUi(_draft);
@@ -2530,6 +2724,7 @@ namespace FixVideoTimeLine
             string first = files[0];
             _previewInfo = info;
             _draft = EncodePlanner.CreateTask(first, info, _settings);
+            ApplyUniformAudioToTracks(_draft, _settings.DefaultAudioCodec, _settings.DefaultAudioBitrateKbps, _settings.DefaultAudioSampleRateHz);
             int autoSubDraft = SubtitleMatcher.AutoAttachSubtitles(_draft);
             ApplyRuntimeHardware(_draft);
             EncodePlanner.NormalizeTask(_draft);
@@ -2565,6 +2760,7 @@ namespace FixVideoTimeLine
             _dgvAudio.Rows.Clear();
             _dgvSoft.Rows.Clear();
             _lblAudioHint.Text = "请先在「文件」页选择源文件，再设置音轨（每个任务独立）。";
+            LoadUniformAudioUi(_settings);
             RefreshSubModePanels();
             LoadVideoUiFromSettings(_settings);
             // 清空预览后按全局配置重算容器提示/锁定态，避免残留上一个文件的提示
@@ -2957,23 +3153,49 @@ namespace FixVideoTimeLine
                 _lblAudioHint.Text = _editing
                     ? "正在编辑队列任务 #" + (_editIndex + 1).ToString(CultureInfo.InvariantCulture) + " 的音轨；修改只影响该任务。"
                     : (_pendingFiles.Count > 1
-                        ? "预览文件的音轨；入队时按此快照统一套用到本批所有文件（按轨位，多出的音轨默认保留）。可勾选保留或逐轨改编码/码率/采样率/提前延后。"
-                        : "当前预览文件的音轨；入队时按此快照。可勾选保留或逐轨改编码/码率/采样率/提前延后。");
+                        ? "预览文件的音轨；入队时按此快照统一套用到本批所有文件（按轨位，多出的音轨默认保留）。"
+                        : "当前预览文件的音轨；入队时按此快照。");
                 for (int i = 0; i < t.AudioTracks.Count; i++)
                 {
                     AudioTrackPlan a = t.AudioTracks[i];
                     _dgvAudio.Rows.Add(new object[] {
                         a.Keep,
                         a.DisplayName,
-                        EncodePlanner.AudioCodecLabel(a.Codec),
-                        a.BitrateKbps.ToString(CultureInfo.InvariantCulture),
-                        EncodePlanner.SampleRateLabel(a.SampleRateHz),
+                        EncodePlanner.AudioSourceCodecLabel(a.SourceCodec),
+                        EncodePlanner.AudioSourceBitrateLabel(a.SourceBitRate),
+                        EncodePlanner.AudioSourceSampleRateLabel(a.SourceSampleRate),
                         a.OffsetSeconds.ToString("0.###", CultureInfo.InvariantCulture),
                         a.Note
                     });
                 }
             }
             finally { _uiLoading = false; }
+            LoadUniformAudioUi(t != null ? t.Settings : _settings);
+        }
+
+        /// <summary>把统一音频设置（编码/码率/采样率）显示到音频页设置行，不触发事件。</summary>
+        private void LoadUniformAudioUi(EncodeSettings s)
+        {
+            if (s == null) return;
+            _uiLoading = true;
+            try
+            {
+                _cmbAudioCodec.SelectedIndex = s.DefaultAudioCodec == AudioCodecKind.Aac ? 1
+                    : (s.DefaultAudioCodec == AudioCodecKind.Mp3 ? 2 : 0);
+                _cmbAudioBitrate.Text = s.DefaultAudioBitrateKbps.ToString(CultureInfo.InvariantCulture);
+                _cmbAudioSampleRate.Text = EncodePlanner.SampleRateLabel(s.DefaultAudioSampleRateHz);
+            }
+            finally { _uiLoading = false; }
+            UpdateUniformAudioEnable();
+        }
+
+        /// <summary>统一音频设置：选择 copy 时码率与采样率不可编辑（置灰），切回 AAC/MP3 恢复。</summary>
+        private void UpdateUniformAudioEnable()
+        {
+            if (_cmbAudioCodec == null || _cmbAudioBitrate == null || _cmbAudioSampleRate == null) return;
+            bool copy = _cmbAudioCodec.SelectedIndex <= 0;
+            _cmbAudioBitrate.Enabled = !copy;
+            _cmbAudioSampleRate.Enabled = !copy;
         }
 
         private void RefreshAudioGridValues()
@@ -2990,12 +3212,12 @@ namespace FixVideoTimeLine
                     AudioTrackPlan a = t.AudioTracks[i];
                     DataGridViewRow r = _dgvAudio.Rows[i];
                     if (Convert.ToBoolean(r.Cells[0].Value) != a.Keep) r.Cells[0].Value = a.Keep;
-                    string cl = EncodePlanner.AudioCodecLabel(a.Codec);
-                    if (Convert.ToString(r.Cells[2].Value) != cl) r.Cells[2].Value = cl;
-                    string br = a.BitrateKbps.ToString(CultureInfo.InvariantCulture);
-                    if (Convert.ToString(r.Cells[3].Value) != br) r.Cells[3].Value = br;
-                    string sr = EncodePlanner.SampleRateLabel(a.SampleRateHz);
-                    if (Convert.ToString(r.Cells[4].Value) != sr) r.Cells[4].Value = sr;
+                    string sc = EncodePlanner.AudioSourceCodecLabel(a.SourceCodec);
+                    if (Convert.ToString(r.Cells[2].Value) != sc) r.Cells[2].Value = sc;
+                    string sb = EncodePlanner.AudioSourceBitrateLabel(a.SourceBitRate);
+                    if (Convert.ToString(r.Cells[3].Value) != sb) r.Cells[3].Value = sb;
+                    string ss = EncodePlanner.AudioSourceSampleRateLabel(a.SourceSampleRate);
+                    if (Convert.ToString(r.Cells[4].Value) != ss) r.Cells[4].Value = ss;
                     string off = a.OffsetSeconds.ToString("0.###", CultureInfo.InvariantCulture);
                     if (Convert.ToString(r.Cells[5].Value) != off) r.Cells[5].Value = off;
                     if (Convert.ToString(r.Cells[6].Value) != a.Note) r.Cells[6].Value = a.Note;
@@ -3038,25 +3260,12 @@ namespace FixVideoTimeLine
                 AudioTrackPlan a = t.AudioTracks[i];
                 DataGridViewRow r = _dgvAudio.Rows[i];
                 try { a.Keep = Convert.ToBoolean(r.Cells[0].Value); } catch { }
-                string cl = Convert.ToString(r.Cells[2].Value);
-                if (cl == "AAC") a.Codec = AudioCodecKind.Aac;
-                else if (cl == "MP3") a.Codec = AudioCodecKind.Mp3;
-                else a.Codec = AudioCodecKind.Copy;
-                int kb;
-                if (EncodePlanner.TryParseKbps(Convert.ToString(r.Cells[3].Value), out kb))
-                    a.BitrateKbps = kb;
-                else { bad = true; badNote = "码率无效（应为 kbps 数字，如 192）"; }
-                int sr;
-                if (EncodePlanner.TryParseSampleRate(Convert.ToString(r.Cells[4].Value), out sr))
-                    a.SampleRateHz = sr;
-                else { bad = true; badNote = "采样率无效（Hz，如 48000；原始=保持原样）"; }
                 double off;
                 if (double.TryParse(Convert.ToString(r.Cells[5].Value).Trim(), NumberStyles.Float,
                     CultureInfo.InvariantCulture, out off) && Math.Abs(off) <= 36000)
                     a.OffsetSeconds = off;
                 else { bad = true; badNote = "提前/延后时间无效（秒，如 0.5 或 -1）"; }
             }
-            // 校验不通过则恢复显示，避免脏值进入快照
             if (bad)
             {
                 _lblAudioHint.Text = badNote + "，已恢复原值。";
@@ -3064,7 +3273,7 @@ namespace FixVideoTimeLine
             }
             else
             {
-                _lblAudioHint.Text = "正数 = 延后，负数 = 提前；单位：秒。码率/采样率可下拉选择或直接输入。MP4 不兼容的编码不允许 copy（自动改 AAC）。";
+                _lblAudioHint.Text = "音轨编码统一采用上方设置；表格只读显示原始编码/码率/采样率供核对。";
                 _lblAudioHint.ForeColor = Color.FromArgb(0x66, 0x66, 0x66);
             }
             ApplyRuntimeHardware(t);
@@ -3075,6 +3284,82 @@ namespace FixVideoTimeLine
             RefreshFileNote();
             RefreshHwHint();
             if (!_editing && _draft != null) RefreshSubModePanels();
+        }
+
+        /// <summary>统一音频设置行变更：写入配置（_settings）+ 当前任务（草稿/编辑任务）的全部音轨。</summary>
+        private void OnUniformAudioChanged()
+        {
+            if (_uiLoading) return;
+            UpdateUniformAudioEnable();
+            AudioCodecKind codec = AudioCodecKind.Copy;
+            if (_cmbAudioCodec.SelectedIndex == 1) codec = AudioCodecKind.Aac;
+            else if (_cmbAudioCodec.SelectedIndex == 2) codec = AudioCodecKind.Mp3;
+            int kb = _settings.DefaultAudioBitrateKbps > 0 ? _settings.DefaultAudioBitrateKbps : 192;
+            string bt = _cmbAudioBitrate.Text.Trim();
+            if (bt.Length > 0 && !EncodePlanner.TryParseKbps(bt, out kb))
+            {
+                // 非法码率：恢复原值，避免脏值进入配置
+                _uiLoading = true;
+                try { _cmbAudioBitrate.Text = _settings.DefaultAudioBitrateKbps.ToString(CultureInfo.InvariantCulture); }
+                finally { _uiLoading = false; }
+                if (_lblAudioUniformNote != null)
+                {
+                    _lblAudioUniformNote.ForeColor = Color.FromArgb(0xC0, 0x30, 0x30);
+                    _lblAudioUniformNote.Text = "码率无效（应为 kbps 数字，如 192；或 256k / 2M），已恢复原值";
+                }
+                return;
+            }
+            int sr = _settings.DefaultAudioSampleRateHz;
+            string st = _cmbAudioSampleRate.Text.Trim();
+            if (!EncodePlanner.TryParseSampleRate(st, out sr))
+            {
+                _uiLoading = true;
+                try { _cmbAudioSampleRate.Text = EncodePlanner.SampleRateLabel(_settings.DefaultAudioSampleRateHz); }
+                finally { _uiLoading = false; }
+                if (_lblAudioUniformNote != null)
+                {
+                    _lblAudioUniformNote.ForeColor = Color.FromArgb(0xC0, 0x30, 0x30);
+                    _lblAudioUniformNote.Text = "采样率无效（Hz，如 48000；原始=保持原样），已恢复原值";
+                }
+                return;
+            }
+            if (_lblAudioUniformNote != null)
+            {
+                _lblAudioUniformNote.ForeColor = Color.FromArgb(0x66, 0x66, 0x66);
+                _lblAudioUniformNote.Text = "所有音轨统一采用此编码设置（保存到配置组）";
+            }
+            // 写入配置（配置组保存的音频设置来源）
+            _settings.DefaultAudioCodec = codec;
+            _settings.DefaultAudioBitrateKbps = kb;
+            _settings.DefaultAudioSampleRateHz = sr;
+            EncodeTask t = ActiveTask();
+            if (t != null)
+            {
+                t.Settings.DefaultAudioCodec = codec;
+                t.Settings.DefaultAudioBitrateKbps = kb;
+                t.Settings.DefaultAudioSampleRateHz = sr;
+                ApplyUniformAudioToTracks(t, codec, kb, sr);
+                ApplyRuntimeHardware(t);
+                EncodePlanner.NormalizeTask(t);
+                RefreshVideoDerivedUi(t);
+                RefreshGridAfterEdit();
+                RefreshFileUiFromTask();
+                RefreshFileNote();
+                RefreshHwHint();
+                if (!_editing && _draft != null) RefreshSubModePanels();
+            }
+        }
+
+        private static void ApplyUniformAudioToTracks(EncodeTask t, AudioCodecKind codec, int kb, int sr)
+        {
+            if (t == null || t.AudioTracks == null) return;
+            for (int i = 0; i < t.AudioTracks.Count; i++)
+            {
+                AudioTrackPlan a = t.AudioTracks[i];
+                a.Codec = codec;
+                a.BitrateKbps = kb;
+                a.SampleRateHz = sr;
+            }
         }
 
         private void OnAddExternalAudio()
@@ -3152,6 +3437,7 @@ namespace FixVideoTimeLine
                 a.IsExternal = true;
                 a.ExternalPath = path;
                 a.SourceCodec = codec;
+                a.SourceBitRate = (info != null && info.Audio != null && info.Audio.Count > 0) ? info.Audio[0].BitRate : 0;
                 a.SourceSampleRate = srcRate;
                 a.DisplayName = "外部：" + Path.GetFileName(path)
                     + (codec.Length > 0 ? " · " + codec : "")
@@ -3159,6 +3445,7 @@ namespace FixVideoTimeLine
                 a.Keep = true;
                 a.Codec = settingsSnapshot.DefaultAudioCodec;
                 a.BitrateKbps = settingsSnapshot.DefaultAudioBitrateKbps;
+                a.SampleRateHz = settingsSnapshot.DefaultAudioSampleRateHz;
                 target.AudioTracks.Add(a);
             }
             if (unread > 0)
@@ -3644,6 +3931,7 @@ namespace FixVideoTimeLine
             if (_draft != null)
             {
                 _draft.Settings = _settings.Clone();
+                ApplyUniformAudioToTracks(_draft, _settings.DefaultAudioCodec, _settings.DefaultAudioBitrateKbps, _settings.DefaultAudioSampleRateHz);
                 ApplyRuntimeHardware(_draft);
                 EncodePlanner.NormalizeTask(_draft);
                 RefreshVideoDerivedUi(_draft);
@@ -3685,6 +3973,7 @@ namespace FixVideoTimeLine
                 f.Controls.Add(cancel);
                 f.AcceptButton = ok;
                 f.CancelButton = cancel;
+                DpiScaling.Apply(f);
                 if (f.ShowDialog(this) != DialogResult.OK) return null;
                 string s = tb.Text.Trim();
                 return s.Length > 0 ? s : null;
@@ -3813,6 +4102,7 @@ namespace FixVideoTimeLine
             if (_draft != null)
             {
                 _draft.Settings = _settings.Clone();
+                ApplyUniformAudioToTracks(_draft, _settings.DefaultAudioCodec, _settings.DefaultAudioBitrateKbps, _settings.DefaultAudioSampleRateHz);
                 ApplyRuntimeHardware(_draft);
                 EncodePlanner.NormalizeTask(_draft);
                 RefreshVideoDerivedUi(_draft);
@@ -4007,6 +4297,11 @@ namespace FixVideoTimeLine
                 sb.Append("\r\n截取：").Append(TrimPlanner.FormatTime(t.TrimStartSeconds)).Append(" – ")
                     .Append(TrimPlanner.FormatTime(t.TrimStartSeconds + t.TrimDurationSeconds))
                     .Append("（时长 ").Append(TrimPlanner.FormatTime(t.TrimDurationSeconds)).Append("）");
+            if (t.HasCrop)
+                sb.Append("\r\n裁切：").Append(t.CropW.ToString(CultureInfo.InvariantCulture)).Append("×")
+                    .Append(t.CropH.ToString(CultureInfo.InvariantCulture)).Append(" @ (")
+                    .Append(t.CropX.ToString(CultureInfo.InvariantCulture)).Append(",")
+                    .Append(t.CropY.ToString(CultureInfo.InvariantCulture)).Append(")（按裁切分辨率输出，不缩放）");
             sb.Append("\r\n输出：").Append(t.EffectiveTargetPath ?? "");
             sb.Append("\r\n参数：").Append(EncodePlanner.TaskSummaryLine(t));
             if (t.Settings != null)
@@ -4894,6 +5189,7 @@ namespace FixVideoTimeLine
             _btnStart.Enabled = false;
             _btnStop.Enabled = true;
             _pgTotal.Value = 0;
+            SetOverallCaption(0);
             UpdateBanner();
             UpdateWorkSlots();
 
@@ -5230,6 +5526,14 @@ namespace FixVideoTimeLine
             if (n <= 0) return;
             int pct = Math.Min(100, Math.Max(0, sum / n));
             try { _pgTotal.Value = pct; } catch { }
+            SetOverallCaption(pct);
+        }
+
+        private void SetOverallCaption(int pct)
+        {
+            if (_pgTotalSkin == null) return;
+            int p = Math.Min(100, Math.Max(0, pct));
+            _pgTotalSkin.SetText("总进度：" + p.ToString(CultureInfo.InvariantCulture) + "%", null);
         }
 
         private string BuildRunHead(Exception fatal)
@@ -5264,7 +5568,9 @@ namespace FixVideoTimeLine
             {
                 lock (_runGate) { if (_runProgress != null) for (int i = 0; i < _runProgress.Count; i++) _runProgress[i] = 100; }
                 try { _pgTotal.Value = 100; } catch { }
+                SetOverallCaption(100);
             }
+            else if (_stopRequested) SetOverallCaption(0);
             // 停止时未开始的任务保持「未开始」（标记位 NotStarted），可再次点击开始重新执行
             AppendLogLine(_stopRequested ? Color.FromArgb(0xB0, 0x50, 0x00) : Color.FromArgb(0x1F, 0x4E, 0x79), head);
             if (fatal != null)
@@ -5352,6 +5658,7 @@ namespace FixVideoTimeLine
                 _formClosing = true;
                 _ioStop = true;
                 if (_slotTimer != null) { _slotTimer.Stop(); _slotTimer.Dispose(); _slotTimer = null; }
+                if (_pgTotalSkin != null) { _pgTotalSkin.Dispose(); _pgTotalSkin = null; }
                 if (_boldFont != null) { _boldFont.Dispose(); _boldFont = null; }
                 if (_monoFont != null) { _monoFont.Dispose(); _monoFont = null; }
             }

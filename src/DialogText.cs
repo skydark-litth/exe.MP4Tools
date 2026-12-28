@@ -37,7 +37,7 @@ namespace FixVideoTimeLine
         {
             if (mode == OutputMode.Overwrite) return "覆盖原文件（不可恢复）";
             if (mode == OutputMode.SameDirectory) return "与源文件同目录（文件名加 _genpts）";
-            return "输出到 genpts 子目录";
+            return "输出到 " + AppConfig.OutSubDir + " 子目录";
         }
 
         /// <summary>输出位置的简短描述：只说明规则，必要时给一个示例目录，不罗列文件。</summary>
@@ -48,7 +48,7 @@ namespace FixVideoTimeLine
 
             string tail = mode == OutputMode.SameDirectory
                 ? "与各源文件同目录，主文件名后加 _genpts。"
-                : "在源文件所在目录下新建 genpts 子目录，文件名与源文件相同。";
+                : "在源文件所在目录下新建 " + AppConfig.OutSubDir + " 子目录，文件名与源文件相同。";
 
             string common = CommonDirectory(files);
             if (common == null) return "输出位置：" + tail;

@@ -332,6 +332,11 @@ namespace FixVideoTimeLine
                 k += "|" + t.TrimStartSeconds.ToString("0.###", Inv)
                     + "|" + t.TrimDurationSeconds.ToString("0.###", Inv);
             }
+            if (t.HasCrop)
+            {
+                k += "|crop|" + t.CropX.ToString(Inv) + "," + t.CropY.ToString(Inv)
+                    + "," + t.CropW.ToString(Inv) + "," + t.CropH.ToString(Inv);
+            }
             return k;
         }
     }

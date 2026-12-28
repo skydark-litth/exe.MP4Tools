@@ -29,8 +29,23 @@ namespace FixVideoTimeLine
                 return inputFile;
             }
 
-            // 子目录模式：<源目录>\genpts\<原文件名>，并确保目录存在
+            // 子目录模式：<源目录>\FFoutput\<原文件名>，并确保目录存在
             return InputScanner.OutputPathFor(inputFile, true);
+        }
+
+        /// <summary>目标已存在时自动加 _1/_2 避让，不覆盖已有文件。</summary>
+        public static string ResolveConflictPath(string path)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return path;
+            string dir = Path.GetDirectoryName(path);
+            string stem = Path.GetFileNameWithoutExtension(path);
+            string ext = Path.GetExtension(path);
+            for (int i = 1; i < 10000; i++)
+            {
+                string cand = Path.Combine(dir, stem + "_" + i.ToString(System.Globalization.CultureInfo.InvariantCulture) + ext);
+                if (!File.Exists(cand)) return cand;
+            }
+            return Path.Combine(dir, stem + "_" + Guid.NewGuid().ToString("N") + ext);
         }
 
         /// <summary>

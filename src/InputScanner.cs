@@ -167,9 +167,26 @@ namespace FixVideoTimeLine
         private static bool IsExcluded(string full)
         {
             if (IsUnderTempDir(full)) return true;
+            if (IsUnderCacheDir(full)) return true;
             if (OutputPlanner.IsGeneratedFile(full)) return true;
             if (OutputPlanner.IsWorkingFile(full)) return true;
             return false;
+        }
+
+        /// <summary>路径是否位于运行目录下的合并缓存根目录（cache）内，避免扫描程序目录时把缓存分段当成输入。</summary>
+        public static bool IsUnderCacheDir(string fullPath)
+        {
+            if (string.IsNullOrEmpty(fullPath)) return false;
+            try
+            {
+                string root = Path.Combine(AppConfig.Root, AppConfig.CacheDirName).TrimEnd('\\', '/');
+                string full = Path.GetFullPath(fullPath).TrimEnd('\\', '/');
+                if (full.Length <= root.Length) return false;
+                return full.StartsWith(root, StringComparison.OrdinalIgnoreCase)
+                    && (full[root.Length] == Path.DirectorySeparatorChar
+                        || full[root.Length] == Path.AltDirectorySeparatorChar);
+            }
+            catch { return false; }
         }
 
         private static bool IsReparsePoint(string dir)

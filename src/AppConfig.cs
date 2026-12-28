@@ -22,7 +22,7 @@ namespace FixVideoTimeLine
     internal static class AppConfig
     {
         public const string AppName = "视频处理小工具";
-        public const string AppVer = "2.17";
+        public const string AppVer = "2.5.1";
 
         /// <summary>二级功能窗口的标题名（视频时间轴修复）。</summary>
         public const string FixFeatureName = "视频时间轴修复";
@@ -33,20 +33,29 @@ namespace FixVideoTimeLine
         /// <summary>二级功能窗口的标题名（视频截取）。</summary>
         public const string TrimFeatureName = "视频截取";
 
-        /// <summary>编码默认输出子目录名：&lt;源目录&gt;\encoded\&lt;原文件名&gt;.&lt;容器扩展名&gt;</summary>
-        public const string EncodeOutSubDir = "encoded";
+        /// <summary>二级功能窗口的标题名（视频裁切）。</summary>
+        public const string CropFeatureName = "视频裁切";
 
-        /// <summary>截取无损复制默认输出子目录名：&lt;源目录&gt;\trimmed\&lt;原名&gt;_&lt;开始&gt;-&lt;结束&gt;&lt;源扩展名&gt;</summary>
-        public const string TrimOutSubDir = "trimmed";
+        /// <summary>二级功能窗口的标题名（视频混流）。</summary>
+        public const string MuxFeatureName = "视频混流";
+
+        /// <summary>二级功能窗口的标题名（音视频分离）。</summary>
+        public const string SeparateFeatureName = "音视频分离";
+
+        /// <summary>各功能统一的默认输出子目录名：&lt;源目录&gt;\FFoutput\&lt;输出文件&gt;。</summary>
+        public const string OutSubDir = "FFoutput";
+
+        /// <summary>编码默认输出子目录名（与全局统一目录同源）。</summary>
+        public const string EncodeOutSubDir = OutSubDir;
+
+        /// <summary>截取无损复制默认输出子目录名（与全局统一目录同源）。</summary>
+        public const string TrimOutSubDir = OutSubDir;
 
         /// <summary>编码配置组文件名（位于运行目录）。</summary>
         public const string EncodeConfigFile = "encode_config.xml";
 
         /// <summary>队列保存文件名（位于运行目录，手工保存/读取）。</summary>
         public const string QueueFile = "queue.xml";
-
-        /// <summary>输出子目录名：&lt;源目录&gt;\genpts\&lt;原文件名&gt;</summary>
-        public const string OutSubDir = "genpts";
 
         /// <summary>同目录输出时追加到主文件名的后缀：a.mp4 -&gt; a_genpts.mp4。</summary>
         public const string OutFileSuffix = "_genpts";
@@ -56,6 +65,12 @@ namespace FixVideoTimeLine
 
         /// <summary>临时文件统一根目录名（位于运行目录下）：&lt;运行目录&gt;\temp\。</summary>
         public const string TempDirName = "temp";
+
+        /// <summary>合并重编码分段缓存根目录名（位于运行目录下）：&lt;运行目录&gt;\cache\merge\。</summary>
+        public const string CacheDirName = "cache";
+
+        /// <summary>分段缓存保留时长（小时）：启动页启动时清理超过此时长的缓存与临时文件。</summary>
+        public const int CacheMaxAgeHours = 72;
 
         /// <summary>覆盖提交失败时保留修复结果的目录名（位于运行目录下）：&lt;运行目录&gt;\recovery\。</summary>
         public const string RecoveryDirName = "recovery";
@@ -135,6 +150,9 @@ namespace FixVideoTimeLine
 
         /// <summary>临时文件统一根目录：&lt;运行目录&gt;\temp。</summary>
         public static string TempRoot { get { return Path.Combine(Root, TempDirName); } }
+
+        /// <summary>合并重编码分段缓存根目录：&lt;运行目录&gt;\cache\merge。</summary>
+        public static string MergeCacheRoot { get { return Path.Combine(Path.Combine(Root, CacheDirName), "merge"); } }
 
         /// <summary>覆盖提交失败时保留修复结果的目录：&lt;运行目录&gt;\recovery。</summary>
         public static string RecoveryDir { get { return Path.Combine(Root, RecoveryDirName); } }
