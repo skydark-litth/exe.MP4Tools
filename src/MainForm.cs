@@ -56,7 +56,7 @@ namespace FixVideoTimeLine
             InitializeUi();
 
             UpdateFfmpegLabel();
-            AppendLog("提示：可直接把视频文件或文件夹拖入本窗口；在「② 输出」选择修复结果的存放方式。");
+            AppendLog("提示：可直接把视频文件或文件夹拖入本窗口；在「输出」选择修复结果的存放方式。");
             AppendMuted("本窗口只显示执行概要；完整明细见 log 目录下的日志文件。");
 
             Shown += delegate { CheckFfmpegOnStartup(); };
@@ -72,6 +72,7 @@ namespace FixVideoTimeLine
 
         private void InitializeUi()
         {
+            UiPrefs.EnsureLoaded();
             Text = AppConfig.FixFeatureName + "  v" + AppConfig.AppVer;
             ClientSize = new Size(760, 752);
             StartPosition = FormStartPosition.CenterScreen;
@@ -84,9 +85,9 @@ namespace FixVideoTimeLine
             Font = _uiFont;
             AllowDrop = true;
 
-            // ---- ① 输入 ----
+            // ---- 输入 ----
             var gb1 = new GroupBox();
-            gb1.Text = "① 选择要修复的视频或文件夹";
+            gb1.Text = "选择要修复的视频或文件夹";
             gb1.Location = new Point(12, 8);
             gb1.Size = new Size(736, 96);
             Controls.Add(gb1);
@@ -107,7 +108,13 @@ namespace FixVideoTimeLine
             _chkSub.Text = "包含子文件夹";
             _chkSub.Location = new Point(368, 29);
             _chkSub.Size = new Size(130, 22);
-            _chkSub.CheckedChanged += delegate { if (_inputPaths.Count > 0) ApplyInput(_inputPaths); };
+            _chkSub.Checked = UiPrefs.FixIncludeSubfolders;
+            _chkSub.CheckedChanged += delegate
+            {
+                UiPrefs.FixIncludeSubfolders = _chkSub.Checked;
+                UiPrefs.Save();
+                if (_inputPaths.Count > 0) ApplyInput(_inputPaths);
+            };
             gb1.Controls.Add(_chkSub);
 
             _lblCount = new Label();
@@ -124,9 +131,9 @@ namespace FixVideoTimeLine
             _lblHint.ForeColor = Color.DimGray;
             gb1.Controls.Add(_lblHint);
 
-            // ---- ② 输出 ----
+            // ---- 输出 ----
             var gb2 = new GroupBox();
-            gb2.Text = "② 输出";
+            gb2.Text = "输出";
             gb2.Location = new Point(12, 110);
             gb2.Size = new Size(736, 248);
             Controls.Add(gb2);
@@ -184,9 +191,9 @@ namespace FixVideoTimeLine
             _chkSkip.Size = new Size(360, 22);
             gb2.Controls.Add(_chkSkip);
 
-            // ---- ③ 执行 ----
+            // ---- 执行 ----
             var gb4 = new GroupBox();
-            gb4.Text = "③ 执行";
+            gb4.Text = "执行";
             gb4.Location = new Point(12, 364);
             gb4.Size = new Size(736, 140);
             Controls.Add(gb4);

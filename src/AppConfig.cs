@@ -22,7 +22,7 @@ namespace FixVideoTimeLine
     internal static class AppConfig
     {
         public const string AppName = "视频处理小工具";
-        public const string AppVer = "2.6";
+        public const string AppVer = "2.6.3";
 
         /// <summary>二级功能窗口的标题名（视频时间轴修复）。</summary>
         public const string FixFeatureName = "视频时间轴修复";

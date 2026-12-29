@@ -132,6 +132,16 @@ namespace FixVideoTimeLine
             return seconds.ToString("0.######", Inv);
         }
 
+        /// <summary>按秒数相对移动预览位置（前为负、后为正）：钳制到 [0, 总时长] 并保留 3 位小数。</summary>
+        public static double SeekTime(double current, double deltaSeconds, double duration)
+        {
+            double t = current + deltaSeconds;
+            if (double.IsNaN(t) || double.IsInfinity(t)) t = 0;
+            if (t < 0) t = 0;
+            if (duration > 0 && t > duration) t = duration;
+            return Math.Round(t, 3);
+        }
+
         /// <summary>开始 + 时长 → 结束时间（时长非正时返回开始时间）。</summary>
         public static double EndFromStartDuration(double start, double duration)
         {

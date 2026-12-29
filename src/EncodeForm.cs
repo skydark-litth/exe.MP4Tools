@@ -215,6 +215,7 @@ namespace FixVideoTimeLine
 
         private void InitializeUi()
         {
+            UiPrefs.EnsureLoaded();
             Text = AppConfig.EncodeFeatureName + "  v" + AppConfig.AppVer;
             // 屏幕工作区是物理像素：先按当前 DPI 换算为逻辑像素，再限制初始尺寸，避免缩放后窗口高出屏幕
             float dpiFactor = DeviceDpi <= 0 ? 1f : DeviceDpi / 96f;
@@ -368,18 +369,25 @@ namespace FixVideoTimeLine
             _chkSubDir.Text = "选择文件夹时含子目录";
             _chkSubDir.Location = new Point(94, 176);
             _chkSubDir.Size = new Size(210, 24);
-            _chkSubDir.Checked = true;   // 默认勾选
+            _chkSubDir.Checked = UiPrefs.EncodeFolderSubdir;
+            _chkSubDir.CheckedChanged += delegate
+            {
+                UiPrefs.EncodeFolderSubdir = _chkSubDir.Checked;
+                UiPrefs.Save();
+            };
             p.Controls.Add(_chkSubDir);
             _chkOverwrite = new CheckBox();
             _chkOverwrite.Text = "覆盖原文件";
             _chkOverwrite.Location = new Point(322, 176);
             _chkOverwrite.Size = new Size(140, 24);
+            _chkOverwrite.Checked = UiPrefs.EncodeOverwrite;
             _chkOverwrite.CheckedChanged += delegate { OnOverwriteChanged(); };
             p.Controls.Add(_chkOverwrite);
             _chkSkipExists = new CheckBox();
             _chkSkipExists.Text = "目标已存在时跳过";
             _chkSkipExists.Location = new Point(478, 176);
             _chkSkipExists.Size = new Size(190, 24);
+            _chkSkipExists.Checked = UiPrefs.EncodeSkipExists;
             _chkSkipExists.CheckedChanged += delegate { OnSkipExistsChanged(); };
             p.Controls.Add(_chkSkipExists);
 
@@ -3229,6 +3237,7 @@ namespace FixVideoTimeLine
             string first = files[0];
             _previewInfo = info;
             _draft = EncodePlanner.CreateTask(first, info, _settings);
+            ApplyUiTaskPrefs(_draft);
             _draft.Cover = _coverDraft.Clone();
             ApplyUniformAudioToTracks(_draft, _settings.DefaultAudioCodec, _settings.DefaultAudioBitrateKbps, _settings.DefaultAudioSampleRateHz);
             int autoSubDraft = SubtitleMatcher.AutoAttachSubtitles(_draft);
@@ -3257,8 +3266,8 @@ namespace FixVideoTimeLine
                 _txtMediaInfo.Text = "";
                 _lblPendingInfo.Text = "尚未选择文件";
                 _lblPendingInfo.ForeColor = Color.FromArgb(0x66, 0x66, 0x66);
-                _chkOverwrite.Checked = false;
-                _chkSkipExists.Checked = false;
+                _chkOverwrite.Checked = UiPrefs.EncodeOverwrite;
+                _chkSkipExists.Checked = UiPrefs.EncodeSkipExists;
                 _cmbSubMode.SelectedIndex = SubModeToIndex(_settings.DefaultSubtitleMode);
                 _lblFileNote.Text = "";
             }
@@ -3397,8 +3406,10 @@ namespace FixVideoTimeLine
         private void OnOverwriteChanged()
         {
             if (_uiLoading) return;
+            UiPrefs.EncodeOverwrite = _chkOverwrite.Checked;
+            UiPrefs.Save();
             EncodeTask t = ActiveTask();
-            if (t == null) { _chkOverwrite.Checked = false; return; }
+            if (t == null) return;
             t.Overwrite = _chkOverwrite.Checked;
             EncodePlanner.NormalizeTask(t);
             RefreshFileUiFromTask();
@@ -3408,9 +3419,19 @@ namespace FixVideoTimeLine
         private void OnSkipExistsChanged()
         {
             if (_uiLoading) return;
+            UiPrefs.EncodeSkipExists = _chkSkipExists.Checked;
+            UiPrefs.Save();
             EncodeTask t = ActiveTask();
-            if (t == null) { _chkSkipExists.Checked = false; return; }
+            if (t == null) return;
             t.SkipIfExists = _chkSkipExists.Checked;
+        }
+
+        /// <summary>把已记住的「覆盖原文件 / 目标已存在时跳过」偏好套用到新创建的任务（新建草稿、批量、拖入）。</summary>
+        private static void ApplyUiTaskPrefs(EncodeTask t)
+        {
+            if (t == null) return;
+            t.Overwrite = UiPrefs.EncodeOverwrite;
+            t.SkipIfExists = UiPrefs.EncodeSkipExists;
         }
 
         private void OnAddToQueue()
@@ -3578,6 +3599,7 @@ namespace FixVideoTimeLine
                     {
                         if (info == null || !info.Probed) continue;
                         task = EncodePlanner.CreateTask(file, info, settingsSnapshot.Clone());
+                        ApplyUiTaskPrefs(task);
                         if (draftSnapshot != null)
                         {
                             // 批量：按预览文件上的音轨/字幕设置统一套用（按轨位、字幕按所选模式+各文件同目录候选）
@@ -5426,6 +5448,7 @@ namespace FixVideoTimeLine
                     MediaInfo info = infos[i];
                     if (info == null || !info.Probed) continue;
                     EncodeTask task = EncodePlanner.CreateTask(paths[i], info, settingsSnapshot.Clone());
+                    ApplyUiTaskPrefs(task);
                     autoSubDrop += SubtitleMatcher.AutoAttachSubtitles(task);
                     ApplyRuntimeHardware(task);
                     EncodePlanner.NormalizeTask(task);

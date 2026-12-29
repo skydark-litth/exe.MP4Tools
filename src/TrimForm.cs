@@ -72,6 +72,8 @@ namespace FixVideoTimeLine
         private Label _lblHint;
         private TrimTrackBar _track;
         private Button _btnPrevFrame, _btnNextFrame;
+        private readonly List<Button> _seekButtons = new List<Button>();
+        private System.Windows.Forms.Timer _previewDebounce;
         private Button _btnStartMinus, _btnStartPlus, _btnEndMinus, _btnEndPlus;
         private ComboBox _cmbStep;
         private TextBox _txtStart, _txtEnd, _txtDur;
@@ -120,6 +122,7 @@ namespace FixVideoTimeLine
 
         private void InitializeUi()
         {
+            UiPrefs.EnsureLoaded();
             Text = AppConfig.TrimFeatureName + "  v" + AppConfig.AppVer;
             ClientSize = new Size(1200, 946);
             FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -129,12 +132,70 @@ namespace FixVideoTimeLine
             _monoFont = new Font("Consolas", 9f);
             _timeFont = new Font("Microsoft YaHei UI", 12f, FontStyle.Bold);
 
+            // 开始/结束时间文本变化时防抖刷新对应的关键帧预览（避免逐键触发抽帧）
+            _previewDebounce = new System.Windows.Forms.Timer();
+            _previewDebounce.Interval = 180;
+            _previewDebounce.Tick += delegate { OnBoundaryPreviewDebounce(); };
+
             BuildSourceGroup();
             BuildPreviewGroup();
             BuildRangeGroup();
             BuildWorkGroup();
+            EnableWholeWindowDrop();
             DpiScaling.Apply(this);
             LayoutRunButtons();
+        }
+
+        /// <summary>整个窗体任意位置（含所有子控件）都接受文件拖入并打开。</summary>
+        private void EnableWholeWindowDrop()
+        {
+            AllowDrop = true;
+            DragEnter += OnWholeWindowDragEnter;
+            DragDrop += OnWholeWindowDragDrop;
+            HookDropRecursive(this);
+        }
+
+        private void HookDropRecursive(Control root)
+        {
+            for (int i = 0; i < root.Controls.Count; i++)
+            {
+                Control c = root.Controls[i];
+                c.AllowDrop = true;
+                c.DragEnter += OnWholeWindowDragEnter;
+                c.DragDrop += OnWholeWindowDragDrop;
+                HookDropRecursive(c);
+            }
+        }
+
+        private void OnWholeWindowDragEnter(object s, DragEventArgs e)
+        {
+            if (e.Data != null && e.Data.GetDataPresent(DataFormats.FileDrop))
+                e.Effect = DragDropEffects.Copy;
+        }
+
+        private void OnWholeWindowDragDrop(object s, DragEventArgs e)
+        {
+            if (e.Data == null || !e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+            string[] items = e.Data.GetData(DataFormats.FileDrop) as string[];
+            if (items == null || items.Length == 0) return;
+            string pick = null;
+            for (int i = 0; i < items.Length; i++)
+            {
+                if (!string.IsNullOrEmpty(items[i]) && File.Exists(items[i]) && AppConfig.IsVideoExt(items[i]))
+                {
+                    pick = items[i];
+                    break;
+                }
+            }
+            if (pick == null) return;
+            if (_running) { MessageBox.Show(this, "正在截取中，请先停止。", AppConfig.TrimFeatureName); return; }
+            if (_ranges.Count > 0)
+            {
+                if (MessageBox.Show(this, "更换源文件将清空当前 " + _ranges.Count.ToString(CultureInfo.InvariantCulture)
+                    + " 个截取区间，确定继续吗？", AppConfig.TrimFeatureName,
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+            }
+            LoadSource(pick, true);
         }
 
         private GroupBox MakeGroup(string text, int x, int y, int w, int h)
@@ -293,14 +354,31 @@ namespace FixVideoTimeLine
             _btnSetStart.Click += delegate { OnSetStartOrEnd(true); };
             _btnSetEnd = MakeButton("设为终点", 112, 380, 94, 30, g);
             _btnSetEnd.Click += delegate { OnSetStartOrEnd(false); };
-            _btnPrevFrame = MakeButton("上一帧", 210, 380, 70, 30, g);
+            _btnPrevFrame = MakeButton("前一帧", 210, 380, 70, 30, g);
             _btnPrevFrame.Click += delegate { OnStepFrame(-1); };
-            _btnNextFrame = MakeButton("下一帧", 284, 380, 70, 30, g);
+            _btnNextFrame = MakeButton("后一帧", 284, 380, 70, 30, g);
             _btnNextFrame.Click += delegate { OnStepFrame(1); };
 
-            _lblKeyInfo = MakeLabel("", 14, 420, 730, 62, g);
+            // 关键帧信息（3 行）移到按钮行右侧，空出下方区域放快速定位按钮
+            _lblKeyInfo = MakeLabel("", 360, 352, 384, 62, g);
             _lblKeyInfo.ForeColor = Color.FromArgb(0x33, 0x33, 0x33);
             _lblKeyInfo.UseMnemonic = false;
+
+            // 快速定位：第一行往前（更早）0.1/0.5/1/2/5/10/30 秒，第二行往后（更晚）同档秒数
+            double[] seekSecs = SeekSeconds();
+            string[] seekLabels = SeekLabels();
+            for (int i = 0; i < seekSecs.Length; i++)
+            {
+                int bx = 14 + i * 105;
+                double back = -seekSecs[i];
+                Button bBack = MakeButton("前" + seekLabels[i] + "秒", bx, 420, 100, 28, g);
+                bBack.Click += delegate { OnSeekRelative(back); };
+                _seekButtons.Add(bBack);
+                double fwd = seekSecs[i];
+                Button bFwd = MakeButton("后" + seekLabels[i] + "秒", bx, 450, 100, 28, g);
+                bFwd.Click += delegate { OnSeekRelative(fwd); };
+                _seekButtons.Add(bFwd);
+            }
 
             _picStartPrev = new PictureBox();
             _picStartPrev.Location = new Point(762, 352);
@@ -341,6 +419,7 @@ namespace FixVideoTimeLine
 
             MakeLabel("开始：", 14, 26, 38, 24, g);
             _txtStart = MakeText(54, 22, 120, 28, g);
+            _txtStart.TextChanged += delegate { OnTimeBoxTextChanged(); };
             _txtStart.Leave += delegate { OnTimeBoxLeave(0); };
             _btnStartMinus = MakeButton("−", 180, 22, 30, 28, g);
             _btnStartMinus.Click += delegate { OnNudge(true, -1); };
@@ -349,6 +428,7 @@ namespace FixVideoTimeLine
 
             MakeLabel("结束：", 250, 26, 38, 24, g);
             _txtEnd = MakeText(290, 22, 120, 28, g);
+            _txtEnd.TextChanged += delegate { OnTimeBoxTextChanged(); };
             _txtEnd.Leave += delegate { OnTimeBoxLeave(1); };
             _btnEndMinus = MakeButton("−", 416, 22, 30, 28, g);
             _btnEndMinus.Click += delegate { OnNudge(false, -1); };
@@ -370,7 +450,13 @@ namespace FixVideoTimeLine
             _cmbStep.Items.Add("1s");
             _cmbStep.Items.Add("2s");
             _cmbStep.Items.Add("5s");
-            _cmbStep.SelectedIndex = 2;
+            _cmbStep.SelectedIndex = UiPrefs.TrimStepIndex >= 0 && UiPrefs.TrimStepIndex <= 5 ? UiPrefs.TrimStepIndex : 2;
+            _cmbStep.SelectedIndexChanged += delegate
+            {
+                if (_cmbStep.SelectedIndex < 0) return;
+                UiPrefs.TrimStepIndex = _cmbStep.SelectedIndex;
+                UiPrefs.Save();
+            };
             g.Controls.Add(_cmbStep);
 
             _lblTimeErr = MakeLabel("", 800, 26, 370, 24, g);
@@ -382,15 +468,28 @@ namespace FixVideoTimeLine
             _rbCopy.Text = "无损复制（保持源容器）";
             _rbCopy.Location = new Point(14, 58);
             _rbCopy.Size = new Size(220, 26);
-            _rbCopy.Checked = true;
-            _rbCopy.CheckedChanged += delegate { if (_rbCopy.Checked) UpdateModeUi(); };
+            _rbCopy.Checked = !UiPrefs.TrimExactMode;
+            _rbCopy.CheckedChanged += delegate
+            {
+                if (!_rbCopy.Checked) return;
+                UiPrefs.TrimExactMode = false;
+                UiPrefs.Save();
+                UpdateModeUi();
+            };
             g.Controls.Add(_rbCopy);
 
             _rbExact = new RadioButton();
             _rbExact.Text = "精确重编码（交接视频重编码窗口）";
             _rbExact.Location = new Point(246, 58);
             _rbExact.Size = new Size(300, 26);
-            _rbExact.CheckedChanged += delegate { if (_rbExact.Checked) UpdateModeUi(); };
+            _rbExact.Checked = UiPrefs.TrimExactMode;
+            _rbExact.CheckedChanged += delegate
+            {
+                if (!_rbExact.Checked) return;
+                UiPrefs.TrimExactMode = true;
+                UiPrefs.Save();
+                UpdateModeUi();
+            };
             g.Controls.Add(_rbExact);
 
             // 模式说明：紧随模式单选，只说明当前所选模式
@@ -419,11 +518,15 @@ namespace FixVideoTimeLine
             _cmbConcurrency.Location = new Point(70, 23);
             _cmbConcurrency.Size = new Size(60, 26);
             for (int i = 1; i <= 5; i++) _cmbConcurrency.Items.Add(i.ToString(CultureInfo.InvariantCulture));
-            _cmbConcurrency.SelectedIndex = 1;
+            int savedConc = UiPrefs.TrimConcurrency < 1 ? 1 : (UiPrefs.TrimConcurrency > 5 ? 5 : UiPrefs.TrimConcurrency);
+            _cmbConcurrency.SelectedIndex = savedConc - 1;
+            _concurrency = savedConc;
             _cmbConcurrency.SelectedIndexChanged += delegate
             {
                 if (_cmbConcurrency.SelectedIndex < 0) return;
                 _concurrency = _cmbConcurrency.SelectedIndex + 1;
+                UiPrefs.TrimConcurrency = _concurrency;
+                UiPrefs.Save();
                 if (_running) _runConcurrency = _concurrency;
             };
             g.Controls.Add(_cmbConcurrency);
@@ -780,7 +883,7 @@ namespace FixVideoTimeLine
 
         /// <summary>
         /// 开始/结束时间按步长微调：进度条、主预览、当前时间与前后关键帧同步到新时间点；
-        /// 右侧开始/结束关键帧预览不随微调变化（只有「设为起点/终点」才更新）。
+        /// 右侧开始/结束关键帧预览同步实时刷新。
         /// </summary>
         private void OnNudge(bool isStart, int dir)
         {
@@ -795,8 +898,25 @@ namespace FixVideoTimeLine
             _uiLoading = true;
             try { box.Text = TrimPlanner.FormatTime(t); }
             finally { _uiLoading = false; }
-            SyncTimeBoxes(isStart ? 0 : 1, false);
+            SyncTimeBoxes(isStart ? 0 : 1, true);
             MovePreviewTo(t);
+        }
+
+        /// <summary>开始/结束时间框文本变化（仅在用户输入时触发，程序赋值由 _uiLoading 屏蔽）：防抖刷新关键帧预览。</summary>
+        private void OnTimeBoxTextChanged()
+        {
+            if (_uiLoading || _duration <= 0 || _running) return;
+            if (_previewDebounce == null) return;
+            _previewDebounce.Stop();
+            _previewDebounce.Start();
+        }
+
+        private void OnBoundaryPreviewDebounce()
+        {
+            if (_previewDebounce != null) _previewDebounce.Stop();
+            if (_formClosing || IsDisposed || Disposing) return;
+            if (_running || _duration <= 0) return;
+            RefreshBoundaryPreviews();
         }
 
         /// <summary>把进度条、主预览、当前时间与前后关键帧定位到时间点 t（不改变开始/结束关键帧预览）。</summary>
@@ -826,6 +946,28 @@ namespace FixVideoTimeLine
             if (t > _duration) t = _duration;
             t = Math.Round(t, 3);
             MovePreviewTo(t);
+        }
+
+        /// <summary>快速定位档位（秒）：0.1 / 0.5 / 1 / 2 / 5 / 10 / 30。</summary>
+        private static double[] SeekSeconds()
+        {
+            double[] a = new double[7];
+            a[0] = 0.1; a[1] = 0.5; a[2] = 1; a[3] = 2; a[4] = 5; a[5] = 10; a[6] = 30;
+            return a;
+        }
+
+        private static string[] SeekLabels()
+        {
+            string[] a = new string[7];
+            a[0] = "0.1"; a[1] = "0.5"; a[2] = "1"; a[3] = "2"; a[4] = "5"; a[5] = "10"; a[6] = "30";
+            return a;
+        }
+
+        /// <summary>按秒数相对移动当前预览位置（前为负=更早、后为正=更晚），同步进度条、主预览、当前时间与关键帧信息。</summary>
+        private void OnSeekRelative(double deltaSeconds)
+        {
+            if (_duration <= 0) return;
+            MovePreviewTo(TrimPlanner.SeekTime(_currentTime, deltaSeconds, _duration));
         }
 
         /// <summary>把已添加区间色带与当前开始/结束标记刷新到进度条上。</summary>
@@ -1379,6 +1521,8 @@ namespace FixVideoTimeLine
             if (_btnSetEnd != null) _btnSetEnd.Enabled = hasSrc;
             if (_btnPrevFrame != null) _btnPrevFrame.Enabled = hasSrc;
             if (_btnNextFrame != null) _btnNextFrame.Enabled = hasSrc;
+            for (int i = 0; i < _seekButtons.Count; i++)
+                if (_seekButtons[i] != null) _seekButtons[i].Enabled = hasSrc;
             if (_btnStartMinus != null) _btnStartMinus.Enabled = hasSrc && idle;
             if (_btnStartPlus != null) _btnStartPlus.Enabled = hasSrc && idle;
             if (_btnEndMinus != null) _btnEndMinus.Enabled = hasSrc && idle;
@@ -1754,6 +1898,7 @@ namespace FixVideoTimeLine
                 return;
             }
             _formClosing = true;
+            if (_previewDebounce != null) { try { _previewDebounce.Stop(); _previewDebounce.Dispose(); } catch { } _previewDebounce = null; }
             _mainSeq++; _startSeq++; _endSeq++;
             if (_ownsLog)
             {
