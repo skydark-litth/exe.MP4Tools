@@ -104,10 +104,11 @@ namespace FixVideoTimeLine
         private Label _lblFileNote, _lblPendingInfo;
 
         // 视频页
-        private ComboBox _cmbCodec, _cmbHwMode, _cmbHardware, _cmbResolution, _cmbFps, _cmbBitrate, _cmbPreset, _cmbContainer;
+        private ComboBox _cmbCodec, _cmbHwMode, _cmbHardware, _cmbResolution, _cmbFps, _cmbBitrate, _cmbPreset, _cmbContainer, _cmbRotation;
         private TextBox _txtWidth, _txtHeight, _txtFps;
         private CheckBox _chkLockAspect;
         private Label _lblHwNote, _lblContainerNote, _lblVideoNote;
+        private ToolTip _tipContainerNote;
         private readonly List<HardwareKind> _hwChoices = new List<HardwareKind>();
 
         // 音频页
@@ -129,6 +130,17 @@ namespace FixVideoTimeLine
         private Button _btnAddSoftSub, _btnRemoveSoftSub;
         private Label _lblSubNote;
         private readonly List<int> _burnEmbIndices = new List<int>();
+
+        // 封面页（v2.6）
+        private RadioButton _rbCoverNone, _rbCoverImage, _rbCoverFrame;
+        private TextBox _txtCoverImage;
+        private Button _btnPickCoverImage;
+        private TrimTrackBar _barCoverFrame;
+        private TextBox _txtCoverFrameSec;
+        private PictureBox _picCover;
+        private Label _lblCoverNote;
+        private int _coverFrameSeq;
+        private Image _coverImage;
 
         // 配置页
         private ComboBox _cmbProfile;
@@ -231,11 +243,13 @@ namespace FixVideoTimeLine
             _tpVideo = tpVideo;
             TabPage tpAudio = new TabPage("音频");
             TabPage tpSub = new TabPage("字幕");
+            TabPage tpCover = new TabPage("封面");
             TabPage tpConfig = new TabPage("配置");
             _tabs.TabPages.Add(tpFile);
             _tabs.TabPages.Add(tpVideo);
             _tabs.TabPages.Add(tpAudio);
             _tabs.TabPages.Add(tpSub);
+            _tabs.TabPages.Add(tpCover);
             _tabs.TabPages.Add(tpConfig);
             _tabs.Selecting += delegate(object s, TabControlCancelEventArgs e)
             {
@@ -246,11 +260,13 @@ namespace FixVideoTimeLine
             BuildVideoTab(tpVideo);
             BuildAudioTab(tpAudio);
             BuildSubtitleTab(tpSub);
+            BuildCoverTab(tpCover);
             BuildConfigTab(tpConfig);
             tpFile.AutoScroll = true;
             tpVideo.AutoScroll = true;
             tpAudio.AutoScroll = true;
             tpSub.AutoScroll = true;
+            tpCover.AutoScroll = true;
             tpConfig.AutoScroll = true;
 
             BuildQueuePanel();
@@ -432,9 +448,27 @@ namespace FixVideoTimeLine
             p.Controls.Add(_cmbContainer);
             _lblContainerNote = new Label();
             _lblContainerNote.Location = new Point(260, 100);
-            _lblContainerNote.Size = new Size(600, 24);
+            _lblContainerNote.Size = new Size(276, 24);
+            _lblContainerNote.AutoEllipsis = true;
             _lblContainerNote.ForeColor = Color.FromArgb(0xB0, 0x50, 0x00);
             p.Controls.Add(_lblContainerNote);
+            _tipContainerNote = new ToolTip();
+            _tipContainerNote.AutoPopDelay = 20000;
+
+            // 与上方「硬件编码器：」(544,24) / 下拉 (646,22) 左对齐
+            MakeLabel("视频旋转：", 544, 100, 96, 26, p);
+            _cmbRotation = new ComboBox();
+            _cmbRotation.DropDownStyle = ComboBoxStyle.DropDownList;
+            _cmbRotation.Location = new Point(646, 98);
+            _cmbRotation.Size = new Size(130, 28);
+            _cmbRotation.Items.Add("不旋转");
+            _cmbRotation.Items.Add("向右 90°");
+            _cmbRotation.Items.Add("向右 180°");
+            _cmbRotation.Items.Add("向左 90°");
+            _cmbRotation.Items.Add("向左 180°");
+            _cmbRotation.SelectedIndex = 0;
+            _cmbRotation.SelectedIndexChanged += delegate { OnRotationChanged(); };
+            p.Controls.Add(_cmbRotation);
 
             MakeLabel("分辨率：", 16, 148, 84, 26, p);
             _cmbResolution = new ComboBox();
@@ -518,17 +552,17 @@ namespace FixVideoTimeLine
             MakeLabel("越靠后，压缩所需时间越多，但画质越好", 338, 292, 420, 26, p);
 
             // GPU 链路设置：只列出本机实测可用的解码方式
-            MakeLabel("硬件解码：", 16, 326, 84, 26, p);
+            MakeLabel("硬件解码：", 16, 340, 84, 26, p);
             _cmbDecode = new ComboBox();
             _cmbDecode.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbDecode.Location = new Point(104, 324);
+            _cmbDecode.Location = new Point(104, 338);
             _cmbDecode.Size = new Size(170, 28);
             _cmbDecode.SelectedIndexChanged += delegate { OnPipelineControlChanged(); };
             p.Controls.Add(_cmbDecode);
-            MakeLabel("缩放处理：", 296, 326, 84, 26, p);
+            MakeLabel("缩放处理：", 296, 340, 84, 26, p);
             _cmbScaleMode = new ComboBox();
             _cmbScaleMode.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbScaleMode.Location = new Point(376, 324);
+            _cmbScaleMode.Location = new Point(376, 338);
             _cmbScaleMode.Size = new Size(130, 28);
             _cmbScaleMode.Items.Add("自动（推荐）");
             _cmbScaleMode.Items.Add("CPU 处理");
@@ -536,10 +570,10 @@ namespace FixVideoTimeLine
             _cmbScaleMode.SelectedIndexChanged += delegate { OnPipelineControlChanged(); };
             p.Controls.Add(_cmbScaleMode);
             // 输出位深与硬件解码/缩放处理同一行，避免页面过高出现滚动条
-            MakeLabel("输出位深：", 530, 326, 84, 26, p);
+            MakeLabel("输出位深：", 530, 340, 84, 26, p);
             _cmbBitDepth = new ComboBox();
             _cmbBitDepth.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbBitDepth.Location = new Point(610, 324);
+            _cmbBitDepth.Location = new Point(610, 338);
             _cmbBitDepth.Size = new Size(190, 28);
             _cmbBitDepth.Items.Add("自动（按源推荐）");
             _cmbBitDepth.Items.Add("8bit");
@@ -549,7 +583,7 @@ namespace FixVideoTimeLine
             RebuildDecodeCombo();
 
             _lblVideoNote = new Label();
-            _lblVideoNote.Location = new Point(16, 358);
+            _lblVideoNote.Location = new Point(16, 372);
             _lblVideoNote.Size = new Size(836, 76);
             _lblVideoNote.ForeColor = Color.FromArgb(0x66, 0x66, 0x66);
             p.Controls.Add(_lblVideoNote);
@@ -567,8 +601,8 @@ namespace FixVideoTimeLine
             int h = measured.Height + DpiScaling.S(parent, 4);
             if (h < DpiScaling.S(parent, 24)) h = DpiScaling.S(parent, 24);
             int maxBottom = parent.ClientSize.Height - DpiScaling.S(parent, 4);
-            int y = _lblVideoNote.Top;
-            if (y + h > maxBottom) y = Math.Max(DpiScaling.S(parent, 356), maxBottom - h);
+            int y = DpiScaling.S(parent, 372);
+            if (y + h > maxBottom) y = Math.Max(DpiScaling.S(parent, 366), maxBottom - h);
             _lblVideoNote.Location = new Point(DpiScaling.S(parent, 16), y);
             _lblVideoNote.Size = new Size(_lblVideoNote.Width,
                 Math.Max(DpiScaling.S(parent, 24), Math.Min(h, maxBottom - y)));
@@ -947,6 +981,426 @@ namespace FixVideoTimeLine
             _grpSoft.Controls.Add(softNote);
         }
 
+        // ======================= 封面页（v2.6） =======================
+
+        private void BuildCoverTab(TabPage p)
+        {
+            var grpSrc = MakeGroup("封面来源", 16, 12, 836, 180, p);
+            _rbCoverNone = new RadioButton();
+            _rbCoverNone.Text = "不使用封面";
+            _rbCoverNone.Location = new Point(16, 28);
+            _rbCoverNone.Size = new Size(150, 26);
+            _rbCoverNone.Checked = true;
+            _rbCoverNone.CheckedChanged += delegate { OnCoverModeChanged(); };
+            grpSrc.Controls.Add(_rbCoverNone);
+
+            _rbCoverImage = new RadioButton();
+            _rbCoverImage.Text = "使用图片文件（jpg / png / bmp）";
+            _rbCoverImage.Location = new Point(16, 68);
+            _rbCoverImage.Size = new Size(260, 26);
+            _rbCoverImage.CheckedChanged += delegate { OnCoverModeChanged(); };
+            grpSrc.Controls.Add(_rbCoverImage);
+            _txtCoverImage = new TextBox();
+            _txtCoverImage.Location = new Point(36, 102);
+            _txtCoverImage.Size = new Size(640, 28);
+            _txtCoverImage.TextChanged += delegate { OnCoverImageTextChanged(); };
+            grpSrc.Controls.Add(_txtCoverImage);
+            _btnPickCoverImage = MakeButton("浏览…", 686, 100, 100, 32, grpSrc);
+            _btnPickCoverImage.Click += delegate { OnPickCoverImage(); };
+
+            _rbCoverFrame = new RadioButton();
+            _rbCoverFrame.Text = "使用视频中的某一帧（按源视频时间轴）";
+            _rbCoverFrame.Location = new Point(16, 142);
+            _rbCoverFrame.Size = new Size(340, 26);
+            _rbCoverFrame.CheckedChanged += delegate { OnCoverModeChanged(); };
+            grpSrc.Controls.Add(_rbCoverFrame);
+
+            var grpFrame = MakeGroup("取帧时间", 16, 200, 836, 104, p);
+            _barCoverFrame = new TrimTrackBar();
+            _barCoverFrame.Location = new Point(14, 30);
+            _barCoverFrame.Size = new Size(600, 40);
+            _barCoverFrame.Minimum = 0;
+            _barCoverFrame.Maximum = 1000;
+            _barCoverFrame.ValueChanged += delegate { OnCoverBarChanged(); };
+            _barCoverFrame.DragEnded += delegate { OnCoverBarDragEnded(); };
+            grpFrame.Controls.Add(_barCoverFrame);
+            MakeLabel("时间(秒)：", 626, 34, 78, 26, grpFrame);
+            _txtCoverFrameSec = new TextBox();
+            _txtCoverFrameSec.Location = new Point(706, 34);
+            _txtCoverFrameSec.Size = new Size(84, 26);
+            _txtCoverFrameSec.TextAlign = HorizontalAlignment.Right;
+            _txtCoverFrameSec.Text = "0";
+            _txtCoverFrameSec.Leave += delegate { OnCoverFrameSecLeave(); };
+            _txtCoverFrameSec.KeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; OnCoverFrameSecLeave(); }
+            };
+            grpFrame.Controls.Add(_txtCoverFrameSec);
+            _lblCoverNote = new Label();
+            _lblCoverNote.Location = new Point(16, 70);
+            _lblCoverNote.Size = new Size(804, 30);
+            _lblCoverNote.ForeColor = Color.FromArgb(0x66, 0x66, 0x66);
+            grpFrame.Controls.Add(_lblCoverNote);
+
+            var grpPrev = MakeGroup("封面预览（按成片分辨率拉伸后显示）", 16, 312, 836, 104, p);
+            _picCover = new PictureBox();
+            _picCover.Location = new Point(16, 22);
+            _picCover.Size = new Size(804, 72);
+            _picCover.SizeMode = PictureBoxSizeMode.Zoom;
+            _picCover.BackColor = Color.FromArgb(0xF2, 0xF2, 0xF2);
+            _picCover.BorderStyle = BorderStyle.FixedSingle;
+            grpPrev.Controls.Add(_picCover);
+        }
+
+        private static int CoverModeToIndex(CoverMode m)
+        {
+            if (m == CoverMode.Image) return 1;
+            if (m == CoverMode.Frame) return 2;
+            return 0;
+        }
+
+        private static CoverMode IndexToCoverMode(int idx)
+        {
+            if (idx == 1) return CoverMode.Image;
+            if (idx == 2) return CoverMode.Frame;
+            return CoverMode.None;
+        }
+
+        /// <summary>当前任务的封面参数（编辑态=编辑任务；草稿=草稿任务；无任务=全局临时封面设置）。</summary>
+        private CoverSpec ActiveCover()
+        {
+            EncodeTask t = ActiveTask();
+            if (t != null)
+            {
+                if (t.Cover == null) t.Cover = new CoverSpec();
+                return t.Cover;
+            }
+            return _coverDraft;
+        }
+
+        private readonly CoverSpec _coverDraft = new CoverSpec();
+
+        /// <summary>把任务的封面参数刷新到封面页控件并触发预览刷新（不触发事件）。</summary>
+        private void LoadCoverUiFromTask(EncodeTask t)
+        {
+            CoverSpec c = t != null ? (t.Cover ?? new CoverSpec()) : _coverDraft;
+            _uiLoading = true;
+            try
+            {
+                int idx = CoverModeToIndex(c.Mode);
+                _rbCoverNone.Checked = idx == 0;
+                _rbCoverImage.Checked = idx == 1;
+                _rbCoverFrame.Checked = idx == 2;
+                _txtCoverImage.Text = c.ImagePath ?? "";
+                _txtCoverFrameSec.Text = c.FrameSeconds.ToString("0.###", CultureInfo.InvariantCulture);
+                double dur = t != null && t.SourceInfo != null ? t.SourceInfo.DurationSeconds : 0;
+                _barCoverFrame.Maximum = 1000;
+                _barCoverFrame.Value = FrameSecondsToBar(c.FrameSeconds, dur);
+            }
+            finally { _uiLoading = false; }
+            RefreshCoverPanels();
+            RequestCoverPreview();
+        }
+
+        private static int FrameSecondsToBar(double sec, double dur)
+        {
+            if (dur <= 0.0005) return 0;
+            double f = sec / dur;
+            if (f < 0) f = 0;
+            if (f > 1) f = 1;
+            return (int)Math.Round(f * 1000);
+        }
+
+        private static double BarToFrameSeconds(int v, double dur)
+        {
+            if (dur <= 0.0005) return 0;
+            double t = dur * v / 1000.0;
+            if (t < 0) t = 0;
+            return Math.Round(t, 3);
+        }
+
+        /// <summary>按当前模式与任务状态刷新封面页控件使能、提示文字。</summary>
+        private void RefreshCoverPanels()
+        {
+            if (_rbCoverNone == null) return;
+            CoverMode mode = _rbCoverNone.Checked ? CoverMode.None : (_rbCoverImage.Checked ? CoverMode.Image : CoverMode.Frame);
+            bool image = mode == CoverMode.Image;
+            bool frame = mode == CoverMode.Frame;
+            _txtCoverImage.Enabled = image;
+            _btnPickCoverImage.Enabled = image;
+            _barCoverFrame.Enabled = frame;
+            _txtCoverFrameSec.Enabled = frame;
+            EncodeTask t = ActiveTask();
+            double dur = t != null && t.SourceInfo != null ? t.SourceInfo.DurationSeconds : 0;
+            if (t == null)
+            {
+                _lblCoverNote.Text = "请先在「文件」页选择源文件后再设置封面（可先选图片文件）。";
+                _lblCoverNote.ForeColor = Color.FromArgb(0x66, 0x66, 0x66);
+            }
+            else
+            {
+                int w, h;
+                CoverPlanner.ComputeOutputSize(t, out w, out h);
+                string size = (w > 0 && h > 0) ? (w.ToString(CultureInfo.InvariantCulture) + "×" + h.ToString(CultureInfo.InvariantCulture)) : "未知";
+                string fmt = CoverPlanner.CoverIsPng(t) ? "PNG（无损）" : "JPEG（-q:v 2，接近视觉无损）";
+                string durText = dur > 0 ? ("视频时长 " + TrimPlanner.FormatTime(dur)) : "视频时长未知";
+                string err = CoverPlanner.Validate(t);
+                if (err.Length > 0)
+                {
+                    _lblCoverNote.Text = err;
+                    _lblCoverNote.ForeColor = Color.FromArgb(0xC0, 0x30, 0x30);
+                }
+                else
+                {
+                    _lblCoverNote.Text = "封面将强制转换为成片分辨率 " + size + "（宽高比不一致时直接拉伸），格式 " + fmt
+                        + "；" + durText + "。取帧应用当前旋转与裁切，不烧录字幕。";
+                    _lblCoverNote.ForeColor = Color.FromArgb(0x66, 0x66, 0x66);
+                }
+            }
+        }
+
+        private void OnCoverModeChanged()
+        {
+            if (_uiLoading) return;
+            CoverSpec c = ActiveCover();
+            c.Mode = _rbCoverNone.Checked ? CoverMode.None
+                : (_rbCoverImage.Checked ? CoverMode.Image : CoverMode.Frame);
+            if (c.Mode == CoverMode.Frame && c.FrameSeconds < 0) c.FrameSeconds = 0;
+            CommitCoverChange();
+        }
+
+        private void OnCoverImageTextChanged()
+        {
+            if (_uiLoading) return;
+            CoverSpec c = ActiveCover();
+            c.ImagePath = _txtCoverImage.Text.Trim();
+            if (c.ImagePath.Length > 0 && c.Mode == CoverMode.None)
+            {
+                // 手动输入路径即视为选择图片模式
+                _uiLoading = true;
+                try { _rbCoverImage.Checked = true; } finally { _uiLoading = false; }
+                c.Mode = CoverMode.Image;
+            }
+            CommitCoverChange();
+        }
+
+        private void OnCoverBarChanged()
+        {
+            if (_uiLoading) return;
+            CoverSpec c = ActiveCover();
+            if (c.Mode != CoverMode.Frame) return;
+            EncodeTask t = ActiveTask();
+            double dur = t != null && t.SourceInfo != null ? t.SourceInfo.DurationSeconds : 0;
+            c.FrameSeconds = BarToFrameSeconds(_barCoverFrame.Value, dur);
+            _uiLoading = true;
+            try { _txtCoverFrameSec.Text = c.FrameSeconds.ToString("0.###", CultureInfo.InvariantCulture); }
+            finally { _uiLoading = false; }
+        }
+
+        private void OnCoverBarDragEnded()
+        {
+            if (_uiLoading) return;
+            CommitCoverChange();
+        }
+
+        private void OnCoverFrameSecLeave()
+        {
+            if (_uiLoading) return;
+            CoverSpec c = ActiveCover();
+            double v;
+            if (!double.TryParse(_txtCoverFrameSec.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out v) || v < 0)
+            {
+                v = c.FrameSeconds;
+                _uiLoading = true;
+                try { _txtCoverFrameSec.Text = v.ToString("0.###", CultureInfo.InvariantCulture); } finally { _uiLoading = false; }
+            }
+            EncodeTask t = ActiveTask();
+            double dur = t != null && t.SourceInfo != null ? t.SourceInfo.DurationSeconds : 0;
+            if (dur > 0 && v > dur - 0.1) v = Math.Max(0, dur - 0.1);
+            if (Math.Abs(v - c.FrameSeconds) < 0.0005)
+            {
+                _uiLoading = true;
+                try { _barCoverFrame.Value = FrameSecondsToBar(c.FrameSeconds, dur); } finally { _uiLoading = false; }
+                return;
+            }
+            c.FrameSeconds = Math.Round(v, 3);
+            _uiLoading = true;
+            try
+            {
+                _txtCoverFrameSec.Text = c.FrameSeconds.ToString("0.###", CultureInfo.InvariantCulture);
+                _barCoverFrame.Value = FrameSecondsToBar(c.FrameSeconds, dur);
+            }
+            finally { _uiLoading = false; }
+            CommitCoverChange();
+        }
+
+        private void OnPickCoverImage()
+        {
+            using (var dlg = new OpenFileDialog())
+            {
+                dlg.Title = "选择封面图片（jpg / jpeg / png / bmp）";
+                dlg.Filter = CoverPlanner.ImageFilter;
+                dlg.CheckFileExists = true;
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                if (!CoverPlanner.IsSupportedImage(dlg.FileName))
+                {
+                    MessageBox.Show(this, "封面图片仅支持 jpg / jpeg / png / bmp。", AppConfig.EncodeFeatureName);
+                    return;
+                }
+                CoverSpec c = ActiveCover();
+                c.Mode = CoverMode.Image;
+                c.ImagePath = dlg.FileName;
+                _uiLoading = true;
+                try
+                {
+                    _rbCoverImage.Checked = true;
+                    _txtCoverImage.Text = dlg.FileName;
+                }
+                finally { _uiLoading = false; }
+                CommitCoverChange();
+            }
+        }
+
+        /// <summary>封面设置变更后的统一收尾：规范化任务、刷新摘要与预览（图片直接加载，取帧异步抽帧）。</summary>
+        private void CommitCoverChange()
+        {
+            EncodeTask t = ActiveTask();
+            if (t != null)
+            {
+                EncodePlanner.NormalizeTask(t);
+                RefreshFileUiFromTask();
+                RefreshFileNote();
+            }
+            RefreshCoverPanels();
+            RequestCoverPreview();
+        }
+
+        /// <summary>刷新封面预览：按最终封面（成片分辨率、拉伸、旋转/裁切后）显示；异步不阻塞界面。</summary>
+        private void RequestCoverPreview()
+        {
+            if (_picCover == null) return;
+            int seq = ++_coverFrameSeq;
+            CoverSpec c = ActiveCover();
+            EncodeTask t = ActiveTask();
+            if (c == null || c.Mode == CoverMode.None)
+            {
+                ClearCoverPreview();
+                return;
+            }
+            if (c.Mode == CoverMode.Image)
+            {
+                string path = c.ImagePath ?? "";
+                if (path.Length == 0 || !File.Exists(path) || !CoverPlanner.IsSupportedImage(path))
+                {
+                    ClearCoverPreview();
+                    return;
+                }
+                string ff = _ffmpeg;
+                EncodeTask snapshot = t != null ? t.Clone() : null;
+                var th = new Thread(delegate()
+                {
+                    byte[] bytes = null;
+                    try
+                    {
+                        if (!string.IsNullOrEmpty(ff) && File.Exists(ff))
+                        {
+                            bytes = CaptureCoverBytes(ff, snapshot, c);
+                        }
+                        else
+                        {
+                            // FFmpeg 未就绪：退回直接读取原图（不拉伸）
+                            bytes = File.ReadAllBytes(path);
+                        }
+                    }
+                    catch { bytes = null; }
+                    Ui(delegate
+                    {
+                        if (_formClosing || IsDisposed || Disposing || seq != _coverFrameSeq) return;
+                        SetCoverPreview(bytes);
+                    });
+                });
+                th.IsBackground = true;
+                th.Start();
+                return;
+            }
+            // 取帧模式：需要源文件与 FFmpeg
+            if (t == null || string.IsNullOrEmpty(t.SourcePath) || t.SourceInfo == null || !t.SourceInfo.Probed)
+            {
+                ClearCoverPreview();
+                return;
+            }
+            string ffmpeg = _ffmpeg;
+            if (string.IsNullOrEmpty(ffmpeg) || !File.Exists(ffmpeg))
+            {
+                ClearCoverPreview();
+                return;
+            }
+            EncodeTask snap = t.Clone();
+            var th2 = new Thread(delegate()
+            {
+                byte[] bytes = null;
+                try { bytes = CaptureCoverBytes(ffmpeg, snap, c); }
+                catch { bytes = null; }
+                Ui(delegate
+                {
+                    if (_formClosing || IsDisposed || Disposing || seq != _coverFrameSeq) return;
+                    SetCoverPreview(bytes);
+                });
+            });
+            th2.IsBackground = true;
+            th2.Start();
+        }
+
+        /// <summary>运行封面归一化命令并读回预览图（输出到临时文件后读入内存，随即删除临时文件）。</summary>
+        private static byte[] CaptureCoverBytes(string ffmpeg, EncodeTask task, CoverSpec c)
+        {
+            EncodeTask snap = task != null ? task.Clone() : new EncodeTask();
+            snap.Cover = c.Clone();
+            string tmp = Path.Combine(AppConfig.TempRoot,
+                "cover_preview_" + Guid.NewGuid().ToString("N") + (CoverPlanner.CoverIsPng(snap) ? ".png" : ".jpg"));
+            try
+            {
+                try { Directory.CreateDirectory(AppConfig.TempRoot); } catch { }
+                List<string> args = CoverPlanner.BuildNormalizeArgs(snap, tmp);
+                var err = new List<string>();
+                int code = EncodeEngine.RunSimple(ffmpeg, args, 15000, err);
+                if (code != 0 || !File.Exists(tmp)) return null;
+                byte[] data = File.ReadAllBytes(tmp);
+                return data.Length > 0 ? data : null;
+            }
+            catch { return null; }
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
+        }
+
+        private void SetCoverPreview(byte[] bytes)
+        {
+            if (_picCover == null) return;
+            if (bytes == null || bytes.Length == 0) { ClearCoverPreview(); return; }
+            try
+            {
+                using (var ms = new MemoryStream(bytes))
+                using (var tmp = new Bitmap(ms))
+                {
+                    Image old = _coverImage;
+                    _coverImage = new Bitmap(tmp);
+                    _picCover.Image = _coverImage;
+                    if (old != null) { try { old.Dispose(); } catch { } }
+                }
+            }
+            catch { ClearCoverPreview(); }
+        }
+
+        private void ClearCoverPreview()
+        {
+            if (_picCover != null) _picCover.Image = null;
+            Image old = _coverImage;
+            _coverImage = null;
+            if (old != null) { try { old.Dispose(); } catch { } }
+        }
+
         private void BuildConfigTab(TabPage p)
         {
             MakeLabel("配置组：", 16, 24, 72, 28, p);
@@ -972,9 +1426,9 @@ namespace FixVideoTimeLine
             _lblConfigInfo.ForeColor = Color.FromArgb(0x55, 0x55, 0x55);
             p.Controls.Add(_lblConfigInfo);
             _lblConfigInfo.Text =
-                "配置组保存：视频（编码格式、硬/软、硬件编码器、分辨率、帧率、目标码率、预设、输出容器）、\r\n"
+                "配置组保存：视频（编码格式、硬/软、硬件编码器、分辨率、帧率、目标码率、预设、输出容器、视频旋转）、\r\n"
                 + "　　　　　　音频默认策略、字幕处理方式与 SRT 样式、并发数。\r\n"
-                + "不包含：单个任务的源文件/目标文件路径与「覆盖原文件」勾选（这些属于具体任务）。\r\n\r\n"
+                + "不包含：单个任务的源文件/目标文件路径、「覆盖原文件」勾选、视频封面（图片路径/取帧时刻，这些属于具体任务，随队列保存）。\r\n\r\n"
                 + "切换配置组只影响之后新加入队列的任务；已在队列里的任务保持各自参数快照。\r\n"
                 + "内置「默认」配置不可删除、不可重命名，但可以修改内容。\r\n\r\n"
                 + "配置文件位置：\r\n" + _configPath + "\r\n\r\n"
@@ -1855,6 +2309,7 @@ namespace FixVideoTimeLine
                 _cmbBitDepth.SelectedIndex = s.BitDepthMode == BitDepthKind.Eight ? 1
                     : (s.BitDepthMode == BitDepthKind.Ten ? 2 : 0);
                 _cmbContainer.SelectedIndex = s.Container == EncodeContainer.Mkv ? 1 : 0;
+                _cmbRotation.SelectedIndex = RotationToIndex(s.RotationMode);
 
                 int resIdx = 0;
                 if (s.ResolutionMode == "1080p") resIdx = 1;
@@ -2169,6 +2624,8 @@ namespace FixVideoTimeLine
             // 编码格式
             s.VideoCodec = _cmbCodec.SelectedIndex == 2 ? VideoCodecKind.Copy
                 : (_cmbCodec.SelectedIndex == 1 ? VideoCodecKind.H265 : VideoCodecKind.H264);
+            // 旋转必须重编码：与裁切一致，选 copy 时自动改为 H.265
+            ForceH265ForRotationIfNeeded(s);
             s.UseHardware = _cmbHwMode.SelectedIndex == 1;
 
             // 硬件列表按新格式重建，并记录选择
@@ -2237,6 +2694,49 @@ namespace FixVideoTimeLine
                 else s.PresetSoftware = picked;
             }
 
+            s.Sanitize();
+            RefreshCopyModeUi();
+            AfterActiveSettingsChanged(true);
+            RefreshCopyModeUi();
+        }
+
+        private static int RotationToIndex(RotationKind r)
+        {
+            if (r == RotationKind.Right90) return 1;
+            if (r == RotationKind.Right180) return 2;
+            if (r == RotationKind.Left90) return 3;
+            if (r == RotationKind.Left180) return 4;
+            return 0;
+        }
+
+        private static RotationKind RotationFromIndex(int idx)
+        {
+            if (idx == 1) return RotationKind.Right90;
+            if (idx == 2) return RotationKind.Right180;
+            if (idx == 3) return RotationKind.Left90;
+            if (idx == 4) return RotationKind.Left180;
+            return RotationKind.None;
+        }
+
+        /// <summary>视频旋转需要重编码：copy 时自动改为 H.265 并同步下拉，与裁切一致。</summary>
+        private void ForceH265ForRotationIfNeeded(EncodeSettings s)
+        {
+            if (s == null || s.RotationMode == RotationKind.None || s.VideoCodec != VideoCodecKind.Copy) return;
+            s.VideoCodec = VideoCodecKind.H265;
+            bool prev = _uiLoading;
+            _uiLoading = true;
+            try { _cmbCodec.SelectedIndex = 1; }
+            finally { _uiLoading = prev; }
+            AppendLogLine(Color.FromArgb(0xB0, 0x50, 0x00), "已启用视频旋转，视频编码由复制改为 H.265 重编码");
+        }
+
+        private void OnRotationChanged()
+        {
+            if (_uiLoading) return;
+            EncodeSettings s = ActiveSettingsForVideo();
+            if (s == null) return;
+            s.RotationMode = RotationFromIndex(_cmbRotation.SelectedIndex);
+            ForceH265ForRotationIfNeeded(s);
             s.Sanitize();
             RefreshCopyModeUi();
             AfterActiveSettingsChanged(true);
@@ -2392,6 +2892,9 @@ namespace FixVideoTimeLine
             }
             RefreshHwHint();
             RefreshFileNote();
+            // 输出分辨率/旋转/裁切变化会影响封面的目标尺寸：刷新封面页提示与预览
+            RefreshCoverPanels();
+            RequestCoverPreview();
         }
 
         private void ApplyRuntimeHardware(EncodeTask t)
@@ -2432,12 +2935,13 @@ namespace FixVideoTimeLine
 
         private void RefreshVideoDerivedUi(EncodeTask active)
         {
-            // 容器下拉与锁定态
+            // 容器下拉与锁定态、视频旋转下拉
             EncodeSettings s = active != null ? active.Settings : _settings;
             _uiLoading = true;
             try
             {
                 _cmbContainer.SelectedIndex = s.Container == EncodeContainer.Mkv ? 1 : 0;
+                _cmbRotation.SelectedIndex = RotationToIndex(s.RotationMode);
                 bool locked = false;
                 if (active != null)
                 {
@@ -2449,6 +2953,7 @@ namespace FixVideoTimeLine
             finally { _uiLoading = false; }
             if (active != null) _lblContainerNote.Text = active.ContainerNote ?? "";
             else _lblContainerNote.Text = "";
+            if (_tipContainerNote != null) _tipContainerNote.SetToolTip(_lblContainerNote, _lblContainerNote.Text);
             if (!_editing && _draft != null)
             {
                 // 草稿的容器可能被自动锁定，回写显示
@@ -2724,6 +3229,7 @@ namespace FixVideoTimeLine
             string first = files[0];
             _previewInfo = info;
             _draft = EncodePlanner.CreateTask(first, info, _settings);
+            _draft.Cover = _coverDraft.Clone();
             ApplyUniformAudioToTracks(_draft, _settings.DefaultAudioCodec, _settings.DefaultAudioBitrateKbps, _settings.DefaultAudioSampleRateHz);
             int autoSubDraft = SubtitleMatcher.AutoAttachSubtitles(_draft);
             ApplyRuntimeHardware(_draft);
@@ -2766,6 +3272,7 @@ namespace FixVideoTimeLine
             // 清空预览后按全局配置重算容器提示/锁定态，避免残留上一个文件的提示
             RefreshVideoDerivedUi(null);
             RefreshHwHint();
+            LoadCoverUiFromTask(null);
         }
 
         private void LoadDraftOrEmpty()
@@ -2823,6 +3330,7 @@ namespace FixVideoTimeLine
             RefreshFileUiFromTask();
             LoadAudioGrid(t);
             LoadSubtitleUiFromTask(t);
+            LoadCoverUiFromTask(t);
             RefreshFileNote();
             RefreshHwHint();
             _chkOverwrite.Enabled = true;
@@ -4302,6 +4810,15 @@ namespace FixVideoTimeLine
                     .Append(t.CropH.ToString(CultureInfo.InvariantCulture)).Append(" @ (")
                     .Append(t.CropX.ToString(CultureInfo.InvariantCulture)).Append(",")
                     .Append(t.CropY.ToString(CultureInfo.InvariantCulture)).Append(")（按裁切分辨率输出，不缩放）");
+            if (t.HasRotation)
+                sb.Append("\r\n旋转：").Append(EncodePlanner.RotationLabel(t.Settings.RotationMode));
+            if (t.HasCover)
+            {
+                string cs = CoverPlanner.Summary(t);
+                if (cs.Length > 0) sb.Append("\r\n").Append(cs);
+                string cerr = CoverPlanner.Validate(t);
+                if (cerr.Length > 0) sb.Append("（" ).Append(cerr).Append("）");
+            }
             sb.Append("\r\n输出：").Append(t.EffectiveTargetPath ?? "");
             sb.Append("\r\n参数：").Append(EncodePlanner.TaskSummaryLine(t));
             if (t.Settings != null)
@@ -4482,6 +4999,7 @@ namespace FixVideoTimeLine
             LayoutActionBar();
             _tabs.SelectedIndex = 0;
             LoadTaskIntoUi(_editTask, true);
+            RefreshCoverPanels();
         }
 
         private void OnSaveEdit()
@@ -4489,6 +5007,13 @@ namespace FixVideoTimeLine
             if (!_editing || _editTask == null) return;
             ApplyRuntimeHardware(_editTask);
             EncodePlanner.NormalizeTask(_editTask);
+            string coverErr = CoverPlanner.Validate(_editTask);
+            if (coverErr.Length > 0)
+            {
+                MessageBox.Show(this, "封面设置不可用：" + coverErr + "\r\n请修改封面设置后再保存。",
+                    AppConfig.EncodeFeatureName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
 
             RunItem targetRun = null;
             bool encodingNow = false;
@@ -5087,6 +5612,27 @@ namespace FixVideoTimeLine
                 return;
             }
 
+            // 封面校验：可执行任务中封面参数无效（图片不存在/格式不支持）时拦截，不启动编码
+            int coverBad = 0;
+            string coverBadReason = "";
+            for (int i = 0; i < runnable.Count; i++)
+            {
+                EncodeTask tk = _queue[runnable[i]].Task;
+                string cerr = CoverPlanner.Validate(tk);
+                if (cerr.Length > 0)
+                {
+                    coverBad++;
+                    if (coverBadReason.Length == 0) coverBadReason = cerr;
+                }
+            }
+            if (coverBad > 0)
+            {
+                MessageBox.Show(this, "有 " + coverBad.ToString(CultureInfo.InvariantCulture)
+                    + " 个任务的封面设置不可用（" + coverBadReason + "），无法开始。\r\n请右键编辑对应任务修改封面，或移除封面后再开始。",
+                    AppConfig.EncodeFeatureName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
             // 覆盖确认（只给条数汇总）
             int overwriteCount = 0;
             for (int i = 0; i < runnable.Count; i++)
@@ -5634,6 +6180,8 @@ namespace FixVideoTimeLine
             _formClosing = true;
             _ioStop = true;
             _pendingStartAfterProbe = false;
+            ClearCoverPreview();
+            if (_tipContainerNote != null) { try { _tipContainerNote.Dispose(); } catch { } _tipContainerNote = null; }
             try
             {
                 CommitSettingsToProfile();

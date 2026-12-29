@@ -327,6 +327,8 @@ namespace FixVideoTimeLine
                 }
                 else { tw = s.CustomWidth > 0 ? MakeEvenMux(s.CustomWidth) : 1280; th = s.CustomHeight > 0 ? MakeEvenMux(s.CustomHeight) : 720; }
             }
+            // 90°/270° 旋转后目标宽高互换，按旋转后画面统一各段分辨率
+            if (EncodePlanner.RotationSwapsDimensions(s.RotationMode)) { int tmp = tw; tw = th; th = tmp; }
             s.ResolutionMode = "custom";
             s.CustomWidth = tw;
             s.CustomHeight = th;

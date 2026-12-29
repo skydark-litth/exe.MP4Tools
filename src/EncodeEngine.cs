@@ -848,6 +848,60 @@ namespace FixVideoTimeLine
             if (task == null || task.Settings == null) { result.Error = "任务为空"; return result; }
             var swTotal = Stopwatch.StartNew();
 
+            // 封面（v2.6）：编码前先把图片文件或源视频某一帧归一化为成片分辨率与格式的临时封面文件；
+            // 同一任务的多级重试复用同一文件，结束时统一清理；失败直接报错（不重试、不编码）。
+            string coverPath = "";
+            if (task.HasCover)
+            {
+                string coverErr = CoverPlanner.Validate(task);
+                if (coverErr.Length > 0)
+                {
+                    result.ExitCode = -1;
+                    result.Error = "封面不可用：" + coverErr;
+                    result.Seconds = swTotal.Elapsed.TotalSeconds;
+                    return result;
+                }
+                coverPath = CoverPlanner.NormalizedPath(task);
+                CoverPlanner.DeleteNormalized(coverPath);
+                var coverErrLines = new List<string>();
+                int coverExit = -1;
+                try
+                {
+                    EnsureDir(coverPath);
+                    List<string> coverArgs = CoverPlanner.BuildNormalizeArgs(task, coverPath);
+                    coverExit = RunSimple(ffmpeg, coverArgs, 60000, coverErrLines);
+                }
+                catch (Exception ex)
+                {
+                    coverErrLines.Add(ex.Message);
+                }
+                if (coverExit != 0 || !File.Exists(coverPath))
+                {
+                    for (int z = 0; z < coverErrLines.Count; z++)
+                        if (onFfLine != null) onFfLine(coverErrLines[z].Trim());
+                    CoverPlanner.DeleteNormalized(coverPath);
+                    result.ExitCode = coverExit == 0 ? -1 : coverExit;
+                    result.Error = "封面生成失败（" + (task.Cover.Mode == CoverMode.Frame ? "视频取帧" : "图片转换") + "，退出码 "
+                        + coverExit.ToString(CultureInfo.InvariantCulture) + "）";
+                    result.Seconds = swTotal.Elapsed.TotalSeconds;
+                    return result;
+                }
+            }
+            try
+            {
+                return EncodeTaskCore(ffmpeg, task, onFfLine, onProgress, onNotice, shouldStop, registerProcess, result, swTotal);
+            }
+            finally
+            {
+                CoverPlanner.DeleteNormalized(coverPath);
+            }
+        }
+
+        private static EncodeResult EncodeTaskCore(
+            string ffmpeg, EncodeTask task,
+            Action<string> onFfLine, Action<int> onProgress, Action<string> onNotice,
+            Func<bool> shouldStop, Action<Process> registerProcess, EncodeResult result, Stopwatch swTotal)
+        {
             // 三级回退：全 GPU → 软解+硬编码 → 全软。只有实际存在 GPU 链路时才需要逐级尝试。
             GpuPathPlan planned = EncodePlanner.PlanGpuPath(task, task.Capability, false);
             int attempts = planned.Tier == 1 ? 3 : (planned.Tier == 2 ? 2 : 1);

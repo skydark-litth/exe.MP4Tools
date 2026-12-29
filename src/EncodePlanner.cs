@@ -32,6 +32,9 @@ namespace FixVideoTimeLine
     /// <summary>输出位深；Auto 按源视频与所选编码链路自动推荐。</summary>
     internal enum BitDepthKind { Auto = 0, Eight = 8, Ten = 10 }
 
+    /// <summary>视频旋转方向；None 为不旋转，180° 左右等价。</summary>
+    internal enum RotationKind { None = 0, Right90 = 1, Right180 = 2, Left90 = 3, Left180 = 4 }
+
     /// <summary>本机硬件能力探测结果（按 FFmpeg 可执行文件缓存到磁盘）。</summary>
     internal class GpuCapability
     {
@@ -148,6 +151,7 @@ namespace FixVideoTimeLine
         public DecodeModeKind DecodeMode = DecodeModeKind.Auto;
         public ScaleModeKind ScaleMode = ScaleModeKind.Auto;
         public BitDepthKind BitDepthMode = BitDepthKind.Auto;
+        public RotationKind RotationMode = RotationKind.None;
 
         public EncodeSettings Clone()
         {
@@ -178,6 +182,7 @@ namespace FixVideoTimeLine
             s.DecodeMode = DecodeMode;
             s.ScaleMode = ScaleMode;
             s.BitDepthMode = BitDepthMode;
+            s.RotationMode = RotationMode;
         }
 
         public void Sanitize()
@@ -219,6 +224,9 @@ namespace FixVideoTimeLine
                 ScaleMode = ScaleModeKind.Auto;
             if (BitDepthMode != BitDepthKind.Auto && BitDepthMode != BitDepthKind.Eight && BitDepthMode != BitDepthKind.Ten)
                 BitDepthMode = BitDepthKind.Auto;
+            if (RotationMode != RotationKind.None && RotationMode != RotationKind.Right90
+                && RotationMode != RotationKind.Right180 && RotationMode != RotationKind.Left90
+                && RotationMode != RotationKind.Left180) RotationMode = RotationKind.None;
         }
     }
 
@@ -390,6 +398,7 @@ namespace FixVideoTimeLine
             XmlStore.Elem(e, "DecodeMode", s.DecodeMode.ToString());
             XmlStore.Elem(e, "ScaleMode", s.ScaleMode.ToString());
             XmlStore.Elem(e, "BitDepthMode", s.BitDepthMode.ToString());
+            XmlStore.Elem(e, "RotationMode", s.RotationMode.ToString());
             SubtitleStyle st = s.SubtitleStyle != null ? s.SubtitleStyle : new SubtitleStyle();
             XmlElement se = XmlStore.Elem(e, "SubtitleStyle", null);
             XmlStore.Elem(se, "FontName", st.FontName);
@@ -428,6 +437,7 @@ namespace FixVideoTimeLine
             s.DecodeMode = XmlStore.EnumVal<DecodeModeKind>(e, "DecodeMode", s.DecodeMode);
             s.ScaleMode = XmlStore.EnumVal<ScaleModeKind>(e, "ScaleMode", s.ScaleMode);
             s.BitDepthMode = XmlStore.EnumVal<BitDepthKind>(e, "BitDepthMode", s.BitDepthMode);
+            s.RotationMode = XmlStore.EnumVal<RotationKind>(e, "RotationMode", s.RotationMode);
             XmlElement se = XmlStore.Child(e, "SubtitleStyle");
             if (se != null)
             {
@@ -814,6 +824,11 @@ namespace FixVideoTimeLine
         public int CropW = 0;
         public int CropH = 0;
         public bool HasCrop { get { return CropEnabled && CropW > 0 && CropH > 0; } }
+        public bool HasRotation { get { return Settings != null && Settings.RotationMode != RotationKind.None; } }
+
+        // 视频封面（v2.6，任务级设置，不写入配置组；随队列 XML 保存、随批量模板套用）
+        public CoverSpec Cover = new CoverSpec();
+        public bool HasCover { get { return Cover != null && Cover.Mode != CoverMode.None; } }
 
         // 规范化时产生的派生状态
         public bool AutoSwitchedToMkv = false;
@@ -847,6 +862,7 @@ namespace FixVideoTimeLine
             t.TrimDurationSeconds = TrimDurationSeconds;
             t.CropEnabled = CropEnabled;
             t.CropX = CropX; t.CropY = CropY; t.CropW = CropW; t.CropH = CropH;
+            t.Cover = Cover != null ? Cover.Clone() : new CoverSpec();
             t.AutoSwitchedToMkv = AutoSwitchedToMkv;
             t.ContainerNote = ContainerNote;
             t.OverwriteDowngraded = OverwriteDowngraded;
@@ -935,6 +951,8 @@ namespace FixVideoTimeLine
         public string VideoFilterSummary = "";
         public string GpuPathSummary = "";
         public int ResolvedBitDepth = 8;
+        /// <summary>封面归一化临时文件路径（空串=本任务无封面）；由编码引擎在编码前生成、结束后清理。</summary>
+        public string CoverPath = "";
     }
 
     /// <summary>一次编码的 GPU 链路计划（纯函数产物；命令构造、界面提示、日志共用，保证显示与实际一致）。</summary>
@@ -1154,6 +1172,30 @@ namespace FixVideoTimeLine
         {
             if (c == VideoCodecKind.Copy) return "复制视频流";
             return c == VideoCodecKind.H265 ? "H.265" : "H.264";
+        }
+
+        public static string RotationLabel(RotationKind r)
+        {
+            if (r == RotationKind.Right90) return "向右 90°";
+            if (r == RotationKind.Right180) return "向右 180°";
+            if (r == RotationKind.Left90) return "向左 90°";
+            if (r == RotationKind.Left180) return "向左 180°";
+            return "不旋转";
+        }
+
+        /// <summary>旋转对应的 FFmpeg 滤镜串；不旋转返回 null。右 90°=transpose=1（顺时针），左 90°=transpose=2（逆时针），180°=水平+垂直翻转。</summary>
+        public static string RotationFilter(RotationKind r)
+        {
+            if (r == RotationKind.Right90) return "transpose=1";
+            if (r == RotationKind.Left90) return "transpose=2";
+            if (r == RotationKind.Right180 || r == RotationKind.Left180) return "hflip,vflip";
+            return null;
+        }
+
+        /// <summary>90°/270° 旋转交换画面宽高。</summary>
+        public static bool RotationSwapsDimensions(RotationKind r)
+        {
+            return r == RotationKind.Right90 || r == RotationKind.Left90;
         }
 
         public static string HardwareLabel(HardwareKind h)
@@ -1407,9 +1449,16 @@ namespace FixVideoTimeLine
                 }
             }
             else { t.CropX = 0; t.CropY = 0; t.CropW = 0; t.CropH = 0; }
-            // 裁切必须重编码：仅当当前编码是 copy 时自动改为 H.265（Q4 选 A）；警告在 warns 建立后追加
+            // 裁切/旋转必须重编码：仅当当前编码是 copy 时自动改为 H.265（Q4 选 A）；警告在 warns 建立后追加
             bool cropForcedH265 = t.HasCrop && t.Settings.VideoCodec == VideoCodecKind.Copy;
-            if (cropForcedH265) t.Settings.VideoCodec = VideoCodecKind.H265;
+            bool rotationForcedH265 = t.HasRotation && t.Settings.VideoCodec == VideoCodecKind.Copy;
+            if (cropForcedH265 || rotationForcedH265) t.Settings.VideoCodec = VideoCodecKind.H265;
+            // 封面参数归一（任务级设置）；源尺寸未知（无媒体信息）时无法按成片分辨率转换，视为不使用封面
+            if (t.Cover == null) t.Cover = new CoverSpec();
+            t.Cover.Sanitize();
+            bool coverDropped = t.Cover.Mode != CoverMode.None && (t.SourceInfo == null || !t.SourceInfo.Probed
+                || t.SourceInfo.Width <= 0 || t.SourceInfo.Height <= 0);
+            if (coverDropped) t.Cover.Mode = CoverMode.None;
 
             // 1) 容器自动锁定 MKV（多音轨 / 软字幕）；条件取消后自动切回 MP4
             string lockReason;
@@ -1442,6 +1491,8 @@ namespace FixVideoTimeLine
             // 2) 音轨：偏移要求重编码；MP4 下不兼容的 copy 强制转 AAC
             var warns = new List<string>();
             if (cropForcedH265) warns.Add("已启用画面裁切，视频编码由复制改为 H.265 重编码");
+            if (rotationForcedH265) warns.Add("已启用视频旋转，视频编码由复制改为 H.265 重编码");
+            if (coverDropped) warns.Add("缺少源视频分辨率信息，无法转换封面，已忽略封面");
             if (t.Settings.VideoCodec == VideoCodecKind.Copy && t.Settings.DefaultSubtitleMode == SubtitleMode.Burn)
             {
                 // 视频流直拷不重编码，烧录（需重渲染）不可能实现
@@ -1729,6 +1780,8 @@ namespace FixVideoTimeLine
                     + t.CropX.ToString(CultureInfo.InvariantCulture) + ","
                     + t.CropY.ToString(CultureInfo.InvariantCulture) + ") ";
             }
+            if (t.HasRotation) prefix += "旋转 " + RotationLabel(t.Settings.RotationMode) + " ";
+            if (t.HasCover) prefix += "封面 " + CoverPlanner.ModeLabel(t.Cover.Mode) + " ";
             if (t.Settings.VideoCodec == VideoCodecKind.Copy) return prefix + "视频流复制（不重编码）";
             return prefix + VideoSummaryCore(t);
         }
@@ -1850,6 +1903,7 @@ namespace FixVideoTimeLine
         {
             if (task == null || task.Settings == null) return false;
             if (task.HasCrop) return true;   // crop 为 CPU 滤镜：硬件帧需 hwdownload
+            if (task.HasRotation) return true;   // transpose/hflip/vflip 为 CPU 滤镜：硬件帧需 hwdownload
             if (task.Settings.DefaultSubtitleMode != SubtitleMode.Burn) return false;
             if (task.BurnSourceKind == SubKind.External) return !string.IsNullOrEmpty(task.BurnExternalPath);
             if (task.BurnEmbeddedIndex < 0) return false;
@@ -2024,6 +2078,8 @@ namespace FixVideoTimeLine
             if (string.IsNullOrEmpty(st.ResolutionMode) || st.ResolutionMode == "original") return null;
             int srcW = task.SourceInfo != null ? task.SourceInfo.Width : 0;
             int srcH = task.SourceInfo != null ? task.SourceInfo.Height : 0;
+            // 旋转 90°/270° 交换宽高：缩放滤镜在旋转之后执行，按旋转后画面方向计算
+            if (RotationSwapsDimensions(st.RotationMode)) { int tmp = srcW; srcW = srcH; srcH = tmp; }
 
             if (st.ResolutionMode == "1080p" || st.ResolutionMode == "720p" || st.ResolutionMode == "480p")
             {
@@ -2278,10 +2334,12 @@ namespace FixVideoTimeLine
             EncodeSettings st = task.Settings;
             EncodeContainer container = st.Container;
             GpuPathPlan plan = PlanGpuPath(task, task.Capability, forceSoftware, tier);
-            // 防御：裁切绝不能与视频流复制并存（NormalizeTask 已兜底，此处避免直接调用绕过）
-            bool copyVideo = st.VideoCodec == VideoCodecKind.Copy && !task.HasCrop;
+            // 防御：裁切/旋转绝不能与视频流复制并存（NormalizeTask 已兜底，此处避免直接调用绕过）
+            bool copyVideo = st.VideoCodec == VideoCodecKind.Copy && !task.HasCrop && !task.HasRotation;
             if (task.HasCrop && st.VideoCodec == VideoCodecKind.Copy)
                 cmd.Warnings.Add("已启用画面裁切，不能视频流复制；本次按 H.265 重编码执行");
+            if (task.HasRotation && st.VideoCodec == VideoCodecKind.Copy)
+                cmd.Warnings.Add("已启用视频旋转，不能视频流复制；本次按 H.265 重编码执行");
             bool hardware = !copyVideo && plan.Encoder != "libx265" && plan.Encoder != "libx264";
             cmd.GpuPathSummary = plan.Describe;
             cmd.ResolvedBitDepth = plan.BitDepth;
@@ -2328,6 +2386,19 @@ namespace FixVideoTimeLine
                 }
             }
 
+            // ---- 封面输入（v2.6）：归一化后的封面文件作为额外输入；MP4 走 attached_pic 视频流，MKV 走 -attach 附件 ----
+            bool hasCover = task.HasCover && task.Cover != null && task.Cover.Mode != CoverMode.None;
+            bool coverMp4 = hasCover && container == EncodeContainer.Mp4;
+            bool coverMkv = hasCover && container == EncodeContainer.Mkv;
+            int coverInput = -1;
+            if (hasCover) cmd.CoverPath = CoverPlanner.NormalizedPath(task);
+            if (coverMp4)
+            {
+                coverInput = nextInput;
+                args.Add("-i"); args.Add(cmd.CoverPath);
+                nextInput++;
+            }
+
             // ---- 视频滤镜（硬件帧下载 → fps 前置 → 缩放 → 烧录字幕）；视频流复制时全部跳过 ----
             var vf = new List<string>();
             if (!copyVideo)
@@ -2335,6 +2406,9 @@ namespace FixVideoTimeLine
             if (plan.NeedDownload) { vf.Add("hwdownload"); vf.Add("format=" + plan.PixFmt); }
             // 画面裁切：源像素坐标，在 fps / 缩放 / 字幕之前
             if (task.HasCrop) vf.Add(CropPlanner.BuildCropFilter(task.CropX, task.CropY, task.CropW, task.CropH));
+            // 视频旋转：裁切之后、fps / 缩放 / 字幕之前（按旋转后画面缩放与烧录）
+            string rotationFilter = RotationFilter(st.RotationMode);
+            if (rotationFilter != null) vf.Add(rotationFilter);
             // 先丢帧再缩放：120fps → 30fps 可省掉 3/4 的缩放/滤镜工作量
             if (plan.FpsPrefixed && st.Fps > 0)
                 vf.Add("fps=" + st.Fps.ToString("0.###", CultureInfo.InvariantCulture));
@@ -2535,17 +2609,23 @@ namespace FixVideoTimeLine
             {
                 args.Add("-map"); args.Add(softMapRefs[j]);
             }
+            // MP4 封面：作为第二条视频流映射并标记 attached_pic（写入 covr 原子）；MKV 封面在末尾用 -attach 作为附件
+            if (coverMp4)
+            {
+                args.Add("-map"); args.Add(coverInput.ToString(CultureInfo.InvariantCulture) + ":v:0");
+            }
 
             // ---- 视频编码参数 ----
             string enc = plan.Encoder;
-            if (task.HasCrop && enc == "copy") enc = VideoEncoderName(VideoCodecKind.H265, hardware, st.Hardware);
+            if ((task.HasCrop || task.HasRotation) && enc == "copy") enc = VideoEncoderName(VideoCodecKind.H265, hardware, st.Hardware);
             args.Add("-c:v"); args.Add(enc);
             if (plan.SetPixFmt) { args.Add("-pix_fmt"); args.Add(plan.PixFmt); }
             bool needHvc1 = container == EncodeContainer.Mp4
                 && (st.VideoCodec == VideoCodecKind.H265
                     || (copyVideo && task.SourceInfo != null
                         && (task.SourceInfo.VideoCodec == "hevc" || task.SourceInfo.VideoCodec == "h265")));
-            if (needHvc1) { args.Add("-tag:v"); args.Add("hvc1"); }
+            // 有封面流时 hvc1 只限定主视频流，避免作用到封面流导致封装报错
+            if (needHvc1) { args.Add(coverMp4 ? "-tag:v:0" : "-tag:v"); args.Add("hvc1"); }
             if (copyVideo)
             {
                 // 视频流直拷：不设预设、码率、帧率、像素格式
@@ -2622,6 +2702,21 @@ namespace FixVideoTimeLine
             for (int j = 0; j < softMapRefs.Count; j++)
             {
                 args.Add("-c:s:" + j.ToString(CultureInfo.InvariantCulture)); args.Add("copy");
+            }
+
+            // ---- 封面输出参数（v2.6） ----
+            if (coverMp4)
+            {
+                // 封面流为第二条视频流（索引 1）：原样写入、标记 attached_pic
+                args.Add("-c:v:1"); args.Add("copy");
+                args.Add("-disposition:v:1"); args.Add("attached_pic");
+            }
+            else if (coverMkv)
+            {
+                // MKV 封面写成附件（带 mimetype 与 filename 元数据），不能走 attached_pic 视频流
+                args.Add("-attach"); args.Add(cmd.CoverPath);
+                args.Add("-metadata:s:t:0"); args.Add("mimetype=" + CoverPlanner.AttachmentMime(task));
+                args.Add("-metadata:s:t:0"); args.Add("filename=" + CoverPlanner.AttachmentName(task));
             }
 
             AddSourceMetadata(args, cmd, task, keptAudio, container);
@@ -2713,6 +2808,9 @@ namespace FixVideoTimeLine
             ds.DefaultAudioSampleRateHz = ts.DefaultAudioSampleRateHz;
             ds.DefaultSubtitleMode = ts.DefaultSubtitleMode;
             ds.SubtitleStyle = ts.SubtitleStyle != null ? ts.SubtitleStyle.Clone() : new SubtitleStyle();
+            ds.RotationMode = ts.RotationMode;
+            // 封面：随批量模板套用（图片模式同批共用同一张图；取帧模式各文件在相同时刻各取各的帧）
+            target.Cover = template.Cover != null ? template.Cover.Clone() : new CoverSpec();
             // 音轨：按轨位套用
             if (target.AudioTracks != null)
             {
@@ -2863,6 +2961,9 @@ namespace FixVideoTimeLine
             XmlStore.Elem(e, "CropY", t.CropY.ToString(CultureInfo.InvariantCulture));
             XmlStore.Elem(e, "CropW", t.CropW.ToString(CultureInfo.InvariantCulture));
             XmlStore.Elem(e, "CropH", t.CropH.ToString(CultureInfo.InvariantCulture));
+            XmlStore.Elem(e, "CoverMode", (t.Cover != null ? t.Cover.Mode : CoverMode.None).ToString());
+            XmlStore.Elem(e, "CoverImagePath", t.Cover != null ? t.Cover.ImagePath : "");
+            XmlStore.Elem(e, "CoverFrameSeconds", XmlStore.Num(t.Cover != null ? t.Cover.FrameSeconds : 0));
             EncodeSettingsXml.Write(e, t.Settings);
             WriteMediaInfo(e, t.SourceInfo);
             WriteAudioTracks(e, t.AudioTracks);
@@ -2896,6 +2997,11 @@ namespace FixVideoTimeLine
             t.CropY = XmlStore.Int(e, "CropY", t.CropY);
             t.CropW = XmlStore.Int(e, "CropW", t.CropW);
             t.CropH = XmlStore.Int(e, "CropH", t.CropH);
+            t.Cover = new CoverSpec();
+            t.Cover.Mode = XmlStore.EnumVal<CoverMode>(e, "CoverMode", CoverMode.None);
+            t.Cover.ImagePath = XmlStore.Str(e, "CoverImagePath", "");
+            t.Cover.FrameSeconds = XmlStore.Dbl(e, "CoverFrameSeconds", 0);
+            t.Cover.Sanitize();
             t.Settings = EncodeSettingsXml.Read(e);
             t.SourceInfo = ReadMediaInfo(e);
             t.AudioTracks = ReadAudioTracks(e);
