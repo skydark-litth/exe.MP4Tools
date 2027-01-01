@@ -34,3 +34,6 @@ tools/_probe*/
 # 历史测试残留（媒体素材与运行产物）
 tools/_run/
 tools/_argvlog/dist/
+
+# 内部设计资料（仅本地保留）
+视频修复重编码工具图标设计.png
