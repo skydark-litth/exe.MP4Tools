@@ -6,19 +6,21 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
+using FormNewUI;
+
 namespace FixVideoTimeLine
 {
     internal class MainForm : Form
     {
         // ---- 控件 ----
-        private Button _btnPickFiles, _btnPickDir, _btnClear, _btnRun, _btnCancel, _btnOpen, _btnFf;
+        private Button _btnPickFiles, _btnPickDir, _btnClear, _btnRun, _btnCancel, _btnOpen;
         private CheckBox _chkSub, _chkSkip;
         private RadioButton _rbSub, _rbOver, _rbReplace;
         private Label _lblSubDesc, _lblOverDesc, _lblReplaceDesc;
-        private Label _lblCount, _lblHint, _lblStatus, _lblFf;
-        private ProgressBar _pgBar;
-        private ProgressBarSkin _pgSkin;
+        private Label _lblCount, _lblHint, _lblStatus;
+        private UiProgressBar _pgBar;
         private RichTextBox _txtLog;
+        private Panel _logBox;
 
         // ---- 字体 ----
         private Font _uiFont;
@@ -30,7 +32,7 @@ namespace FixVideoTimeLine
         private readonly List<string> _inputPaths = new List<string>();
         private List<string> _scanFiles = new List<string>();
         private string _lastOutput;
-        private string _lastOutputDir;   // 输出目录（弹窗只给目录，不罗列文件）
+        private string _lastOutputDir;   // 最近一次输出所在目录（结束时写入日志区，不弹窗）
         private volatile bool _stopRequested;
         private volatile System.Diagnostics.Process _currentProcess;
         private volatile bool _running;
@@ -55,14 +57,12 @@ namespace FixVideoTimeLine
             Icon = AppIcon.Load();
             InitializeUi();
 
-            UpdateFfmpegLabel();
             AppendLog("提示：可直接把视频文件或文件夹拖入本窗口；在「输出」选择修复结果的存放方式。");
-            AppendMuted("本窗口只显示执行概要；完整明细见 log 目录下的日志文件。");
+            AppendMuted("本窗口只显示执行概要；完整明细见 log 文件夹下的日志文件。");
 
             Shown += delegate { CheckFfmpegOnStartup(); };
             FormClosed += delegate
             {
-                if (_pgSkin != null) _pgSkin.Dispose();
                 if (_logFontBold != null) _logFontBold.Dispose();
                 if (_summaryFont != null) _summaryFont.Dispose();
                 if (_logFont != null) _logFont.Dispose();
@@ -74,12 +74,12 @@ namespace FixVideoTimeLine
         {
             UiPrefs.EnsureLoaded();
             Text = AppConfig.FixFeatureName + "  v" + AppConfig.AppVer;
-            ClientSize = new Size(760, 752);
+            ClientSize = new Size(760, 740);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             _uiFont = new Font("Microsoft YaHei UI", 9f);
-            _logFont = new Font("Consolas", 9f);
+            _logFont = new Font("Microsoft YaHei UI", 9f);   // 工作日志区字体全程序统一（与重编码页一致）
             _logFontBold = new Font(_logFont, FontStyle.Bold);
             _summaryFont = new Font("Microsoft YaHei UI", 11f, FontStyle.Bold);
             Font = _uiFont;
@@ -106,7 +106,7 @@ namespace FixVideoTimeLine
 
             _chkSub = new CheckBox();
             _chkSub.Text = "包含子文件夹";
-            _chkSub.Location = new Point(368, 29);
+            _chkSub.Location = new Point(368, 28);
             _chkSub.Size = new Size(130, 22);
             _chkSub.Checked = UiPrefs.FixIncludeSubfolders;
             _chkSub.CheckedChanged += delegate
@@ -119,8 +119,9 @@ namespace FixVideoTimeLine
 
             _lblCount = new Label();
             _lblCount.Text = "尚未选择";
-            _lblCount.Location = new Point(508, 31);
+            _lblCount.Location = new Point(508, 29);
             _lblCount.Size = new Size(216, 20);
+            _lblCount.TextAlign = ContentAlignment.MiddleLeft;
             _lblCount.ForeColor = Color.DimGray;
             gb1.Controls.Add(_lblCount);
 
@@ -139,7 +140,7 @@ namespace FixVideoTimeLine
             Controls.Add(gb2);
 
             _rbSub = new RadioButton();
-            _rbSub.Text = "输出到子目录 genpts（推荐）";
+            _rbSub.Text = "输出到子文件夹 " + AppConfig.OutSubDir + "（推荐）";
             _rbSub.Location = new Point(14, 19);
             _rbSub.Size = new Size(320, 22);
             _rbSub.Checked = true;
@@ -147,7 +148,7 @@ namespace FixVideoTimeLine
             gb2.Controls.Add(_rbSub);
 
             _lblSubDesc = new Label();
-            _lblSubDesc.Text = "在源视频所在目录下新建 genpts 子目录，输出文件名与源文件相同；\r\n原文件保持不变，可反复重跑。";
+            _lblSubDesc.Text = "在源视频所在文件夹下新建 " + AppConfig.OutSubDir + " 子文件夹，输出文件名与源文件相同；\r\n原文件保持不变，可反复重跑。";
             _lblSubDesc.AutoSize = false;
             _lblSubDesc.Location = new Point(34, 42);
             _lblSubDesc.Size = new Size(690, 38);
@@ -155,7 +156,7 @@ namespace FixVideoTimeLine
             gb2.Controls.Add(_lblSubDesc);
 
             _rbOver = new RadioButton();
-            _rbOver.Text = "与原文件在同一目录";
+            _rbOver.Text = "与原文件在同一文件夹";
             _rbOver.Location = new Point(14, 84);
             _rbOver.Size = new Size(320, 22);
             _rbOver.CheckedChanged += delegate { if (_rbOver.Checked) OnOutputModeChanged(); };
@@ -195,67 +196,68 @@ namespace FixVideoTimeLine
             var gb4 = new GroupBox();
             gb4.Text = "执行";
             gb4.Location = new Point(12, 364);
-            gb4.Size = new Size(736, 140);
+            gb4.Size = new Size(736, 84);
             Controls.Add(gb4);
 
-            _btnOpen = MakeButton("打开输出目录", 364, 22, 118, 34);
-            _btnOpen.Click += delegate { OnOpenOutput(); };
-            gb4.Controls.Add(_btnOpen);
-
-            _btnRun = MakeButton("开始修复", 492, 22, 130, 34);
+            // 按钮顺序与其他窗体一致：开始修复 → 停止 → 打开输出文件夹
+            _btnRun = MakeButton("开始修复", 352, 8, 130, 34);
             _btnRun.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
             _btnRun.Click += delegate { RunFix(); };
             gb4.Controls.Add(_btnRun);
 
-            _btnCancel = MakeButton("停止", 632, 22, 90, 34);
+            _btnCancel = MakeButton("停止", 492, 8, 90, 34);
             _btnCancel.Enabled = false;
             _btnCancel.Click += delegate { OnCancel(); };
             gb4.Controls.Add(_btnCancel);
 
-            _lblStatus = new Label();
-            _lblStatus.Text = "就绪";
-            _lblStatus.Location = new Point(14, 60);
-            _lblStatus.Size = new Size(708, 18);
-            _lblStatus.ForeColor = Color.DimGray;
-            gb4.Controls.Add(_lblStatus);
+            _btnOpen = MakeButton("打开输出文件夹", 592, 8, 130, 34);
+            _btnOpen.Click += delegate { OnOpenOutput(); };
+            gb4.Controls.Add(_btnOpen);
 
-            // 进度条加高到 45px，内部由 ProgressBarSkin 补画两行文字：
-            //   总进度：NN%
-            //   当前：文件名 (NN%)
-            _pgBar = new ProgressBar();
-            _pgBar.Location = new Point(14, 78);
-            _pgBar.Size = new Size(708, 45);
+            // 进度条统一为自绘圆角条（v3.0 方案 A）：条内单行文字「总进度：NN% · 当前：文件名 (NN%)」
+            _pgBar = new UiProgressBar();
+            _pgBar.Location = new Point(14, 48);
+            _pgBar.Size = new Size(708, 26);
             _pgBar.Minimum = 0;
             _pgBar.Maximum = 100;
+            _pgBar.TextFont = _uiFont;
             gb4.Controls.Add(_pgBar);
-            _pgSkin = new ProgressBarSkin(_pgBar, _logFont);
 
             // ---- 日志 ----
+            // 日志区：无边框 RichTextBox 放进自绘圆角浅边框面板（去掉系统 3D 边）
+            _logBox = new Panel();
+            _logBox.Location = new Point(12, 456);
+            _logBox.Size = new Size(736, 268);
+            _logBox.BackColor = Color.White;
+            Controls.Add(_logBox);
+            UiTheme.MakeInputBox(_logBox);
+
+            // 状态行放进圆角框内顶部（原在执行组底部，框外看起来像游离文字）
+            _lblStatus = new Label();
+            _lblStatus.Text = "就绪";
+            _lblStatus.Location = new Point(10, 5);
+            _lblStatus.Size = new Size(716, 18);
+            _lblStatus.ForeColor = Color.DimGray;
+            _lblStatus.BackColor = Color.White;
+            _lblStatus.TextAlign = ContentAlignment.MiddleLeft;
+            _lblStatus.AutoEllipsis = true;
+            _logBox.Controls.Add(_lblStatus);
+
             _txtLog = new RichTextBox();
-            _txtLog.Location = new Point(12, 516);
-            _txtLog.Size = new Size(736, 188);
+            _txtLog.Location = new Point(2, 26);
+            _txtLog.Size = new Size(_logBox.Width - 4, _logBox.Height - 28);
             _txtLog.ReadOnly = true;
+            _txtLog.BorderStyle = BorderStyle.None;
             _txtLog.WordWrap = false;                       // 配合 Both 提供横向滚动条
             _txtLog.ScrollBars = RichTextBoxScrollBars.Both;
             _txtLog.BackColor = Color.White;
             _txtLog.Font = _logFont;
             _txtLog.MaxLength = int.MaxValue;               // 不设上限，执行过程全量展示
             _txtLog.DetectUrls = false;
-            Controls.Add(_txtLog);
+            _txtLog.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+            _logBox.Controls.Add(_txtLog);
 
-            // ---- 底部 ----
-            _btnFf = MakeButton("检测 / 下载 FFmpeg", 12, 716, 152, 26);
-            _btnFf.Click += delegate { OnFetchFfmpeg(); };
-            Controls.Add(_btnFf);
-
-            _lblFf = new Label();
-            _lblFf.Text = "FFmpeg：检测中...";
-            _lblFf.Location = new Point(172, 721);
-            _lblFf.Size = new Size(576, 20);
-            _lblFf.AutoEllipsis = true;
-            Controls.Add(_lblFf);
-
-            // ---- 拖放 ----
+            // ---- 拖放 ----（FFmpeg 检测/下载已在启动页处理，此处不再放置底部状态条）
             DragEnter += delegate(object s, DragEventArgs e)
             {
                 if (e.Data.GetDataPresent(DataFormats.FileDrop))
@@ -266,7 +268,17 @@ namespace FixVideoTimeLine
                 string[] items = e.Data.GetData(DataFormats.FileDrop) as string[];
                 if (items != null && items.Length > 0) ApplyInput(new List<string>(items));
             };
-            DpiScaling.Apply(this);
+            // v3.0 无标题卡片分组：清空标题、组高按无标题收紧（须在 UiDpi 之前）
+            UiTheme.SkinGroupAsCard(gb1);
+            UiTheme.SkinGroupAsCard(gb2);
+            UiTheme.SkinGroupAsCard(gb4);
+            gb1.Text = ""; gb2.Text = ""; gb4.Text = "";
+            UiDpi.Apply(this);
+            // Win11 浅色外观：窗体底色 + 圆角卡片分组 + 圆角按钮/复选单选自绘 + DWM 圆角与 Mica
+            UiTheme.Apply(this);
+            UiTheme.MakePrimary(_btnRun);
+            UiTheme.NormalizePanelBacks(this);
+            UiTheme.SkinRecursive(this);
         }
 
         private static Button MakeButton(string text, int x, int y, int w, int h)
@@ -293,17 +305,6 @@ namespace FixVideoTimeLine
             {
                 act();
             }
-        }
-
-        /// <summary>在 UI 线程上弹消息框，返回用户选择。</summary>
-        private DialogResult UiMessage(string text, MessageBoxButtons buttons, MessageBoxIcon icon)
-        {
-            DialogResult r = DialogResult.OK;
-            Ui(delegate
-            {
-                r = MessageBox.Show(this, text, AppConfig.AppName, buttons, icon);
-            });
-            return r;
         }
 
         // ---------------- 日志框 ----------------
@@ -344,6 +345,7 @@ namespace FixVideoTimeLine
         /// <summary>程序级错误：白字红底加粗，视觉上显著区别于业务失败。</summary>
         private void AppendError(string text)
         {
+            Log.Err(text);
             Ui(delegate
             {
                 RichTextBox rtb = _txtLog;
@@ -366,6 +368,7 @@ namespace FixVideoTimeLine
         /// <summary>汇总标题：唯一放大加粗的内容。</summary>
         private void AppendSummaryTitle(string text)
         {
+            Log.Ui(CFail, text);
             Ui(delegate
             {
                 RichTextBox rtb = _txtLog;
@@ -398,6 +401,7 @@ namespace FixVideoTimeLine
 
         private void AppendLineCore(string text, Color color, Font font)
         {
+            Log.Ui(color, text);
             RichTextBox rtb = _txtLog;
             if (rtb == null) return;
             Font f = (font == null) ? _logFont : font;
@@ -435,16 +439,15 @@ namespace FixVideoTimeLine
             });
         }
 
-        /// <summary>设置进度条内的两行文字；两参均为 null 表示清空。</summary>
+        /// <summary>设置进度条内的文字；两参均为 null 表示清空。第二行（当前文件）合并到单行末尾。</summary>
         private void SetProgressText(string line1, string line2)
         {
-            ProgressBarSkin skin = _pgSkin;
-            if (skin == null) return;
-            Ui(delegate
-            {
-                if (line1 == null && line2 == null) skin.ClearText();
-                else skin.SetText(line1, line2);
-            });
+            UiProgressBar bar = _pgBar;
+            if (bar == null) return;
+            string text = line1 ?? "";
+            if (!string.IsNullOrEmpty(line2))
+                text = text.Length == 0 ? line2 : line1 + "  " + line2;
+            Ui(delegate { bar.SetText(text.Length == 0 ? null : text, null); });
         }
 
         /// <summary>启用/禁用一组控件（UI 线程）。</summary>
@@ -487,7 +490,7 @@ namespace FixVideoTimeLine
 
             if (mode == OutputMode.SameDirectory)
             {
-                AppendLog("输出方式：与源文件同目录，主文件名加 _genpts 后缀，原文件不变。");
+                AppendLog("输出方式：与源文件同文件夹，主文件名加 _genpts 后缀，原文件不变。");
             }
             else if (mode == OutputMode.Overwrite)
             {
@@ -495,7 +498,7 @@ namespace FixVideoTimeLine
             }
             else
             {
-                AppendLog("输出方式：输出到每个源文件所在目录的 genpts 子目录，原文件不变。");
+                AppendLog("输出方式：输出到每个源文件所在文件夹的 " + AppConfig.OutSubDir + " 子文件夹，原文件不变。");
             }
         }
 
@@ -539,7 +542,6 @@ namespace FixVideoTimeLine
             catch (Exception ex)
             {
                 AppendError("打开文件选择框失败：" + ex.Message);
-                UiMessage("打开文件选择框失败：\r\n" + ex.Message, MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
@@ -553,7 +555,6 @@ namespace FixVideoTimeLine
             catch (Exception ex)
             {
                 AppendError("打开文件夹选择框失败：" + ex.Message);
-                UiMessage("打开文件夹选择框失败：\r\n" + ex.Message, MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
             if (string.IsNullOrEmpty(dir)) return;   // 用户取消
@@ -567,7 +568,6 @@ namespace FixVideoTimeLine
             catch (Exception ex)
             {
                 AppendError("读取所选文件夹失败：" + ex.Message);
-                UiMessage("读取所选文件夹失败：\r\n" + ex.Message, MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
@@ -639,81 +639,6 @@ namespace FixVideoTimeLine
             }
         }
 
-        private void UpdateFfmpegLabel()
-        {
-            string ff = FfmpegManager.Find();
-            if (ff != null)
-            {
-                _lblFf.Text = "FFmpeg：已就绪  ·  " + FfmpegManager.Version(ff);
-                _lblFf.ForeColor = Color.ForestGreen;
-            }
-            else
-            {
-                _lblFf.Text = "FFmpeg：未检测到（首次修复时自动下载，约 85 ~ 115 MB）";
-                _lblFf.ForeColor = Color.OrangeRed;
-            }
-        }
-
-        private void OnFetchFfmpeg()
-        {
-            if (_running) return;
-
-            string ff = FfmpegManager.Find();
-            if (ff != null)
-            {
-                AppendLog("FFmpeg：" + ff);
-                AppendLog("版本：" + FfmpegManager.Version(ff));
-                UpdateFfmpegLabel();
-                return;
-            }
-
-            _running = true;
-            _stopRequested = false;
-            SetBusy(true);
-
-            var worker = new System.Threading.Thread(delegate()
-            {
-                try
-                {
-                    AppendLog("exe 目录内没有 FFmpeg，开始自动下载...");
-                    Log.Open();
-                    Log.Info("===== 手动获取 FFmpeg =====");
-                    string got = FfmpegManager.Install(
-                        delegate(string m) { SetStatus(m); AppendMuted(m); Log.Dl(m); },
-                        delegate { return _stopRequested; });
-                    AppendOk("FFmpeg 已安装：" + got);
-                    AppendOk("版本：" + FfmpegManager.Version(got));
-                }
-                catch (OperationCanceledException)
-                {
-                    AppendWarn("已取消获取 FFmpeg；未安装任何文件。");
-                    Log.Warn("用户取消获取 FFmpeg");
-                    SetStatus("已取消获取 FFmpeg");
-                }
-                catch (Exception ex)
-                {
-                    AppendError("FFmpeg 获取失败：" + ex.Message);
-                    Log.Err("FFmpeg 获取失败：" + ex.Message);
-                    SetStatus("FFmpeg 获取失败");
-                }
-                finally
-                {
-                    Log.Close();
-                    SetProgress(0);
-                    UpdateFfmpegLabelSafe();
-                    _running = false;
-                    SetBusy(false);
-                }
-            });
-            worker.IsBackground = true;
-            worker.Start();
-        }
-
-        private void UpdateFfmpegLabelSafe()
-        {
-            Ui(delegate { UpdateFfmpegLabel(); });
-        }
-
         private string EnsureFfmpeg()
         {
             string ff = FfmpegManager.Find();
@@ -728,7 +653,6 @@ namespace FixVideoTimeLine
 
             Log.Ok("[FFmpeg 已安装] " + ff);
             AppendOk("FFmpeg 已就绪：" + ff);
-            UpdateFfmpegLabel();
             return ff;
         }
 
@@ -740,8 +664,8 @@ namespace FixVideoTimeLine
 
             if (_inputPaths.Count == 0)
             {
-                MessageBox.Show(this, "请先选择要修复的视频文件或文件夹。", AppConfig.AppName,
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                AppendWarn("请先选择要修复的视频文件或文件夹。");
+                SetStatus("请先选择要修复的视频文件或文件夹");
                 return;
             }
 
@@ -767,7 +691,7 @@ namespace FixVideoTimeLine
             worker.Start();
         }
 
-        /// <summary>后台编排：先（必要时递归）扫描，扫完在 UI 线程确认，再修复。</summary>
+        /// <summary>后台编排：先（必要时递归）扫描，扫完就开始修复（仅覆盖原文件需一次确认）。</summary>
         private void RunScanThenFix(List<string> inputs, bool includeSub, OutputMode mode, bool skipExists)
         {
             List<string> files;
@@ -797,7 +721,8 @@ namespace FixVideoTimeLine
             }
             catch (Exception ex)
             {
-                UiMessage("扫描输入时出错：" + ex.Message, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                AppendError("扫描输入时出错：" + ex.Message);
+                SetStatus("扫描失败");
                 FinishRunUi();
                 return;
             }
@@ -820,8 +745,8 @@ namespace FixVideoTimeLine
                     : "所选内容里没有找到可处理的视频文件。";
                 if (skippedDirs > 0)
                     msg += string.Format(CultureInfo.InvariantCulture,
-                        "\r\n\r\n另有 {0} 个文件夹因无访问权限被跳过。", skippedDirs);
-                UiMessage(msg, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        "  另有 {0} 个文件夹因无访问权限被跳过。", skippedDirs);
+                AppendWarn(msg);
                 SetStatus("未找到视频文件");
                 FinishRunUi();
                 return;
@@ -836,8 +761,8 @@ namespace FixVideoTimeLine
             _scanFiles = new List<string>(files);
             SetStatus(string.Format(CultureInfo.InvariantCulture, "待处理 {0} 个文件", files.Count));
 
-            // 在 UI 线程弹确认（含覆盖模式的两次危险确认）
-            if (!ConfirmRun(files, mode))
+            // 普通模式扫描完直接开始（与其他窗体操作模式一致）；仅「覆盖原文件」这一不可恢复操作需要一次确认
+            if (mode == OutputMode.Overwrite && !ConfirmOverwriteRun(files, mode))
             {
                 SetStatus("已取消");
                 FinishRunUi();
@@ -856,33 +781,15 @@ namespace FixVideoTimeLine
             SetBusy(false);
         }
 
-        /// <summary>构造预览并在 UI 线程弹确认；返回是否继续。
-        /// 弹窗正文由 DialogText 统一构造（只给汇总，不罗列文件清单）。</summary>
-        private bool ConfirmRun(List<string> files, OutputMode mode)
+        /// <summary>覆盖原文件前的一次危险操作确认（与重编码窗体的覆盖确认一致）；正文由 DialogText 统一构造。</summary>
+        private bool ConfirmOverwriteRun(List<string> files, OutputMode mode)
         {
-            bool overwrite = mode == OutputMode.Overwrite;
-
             bool ok = false;
             Ui(delegate
             {
-                if (overwrite)
-                {
-                    DialogResult a1 = MessageBox.Show(this, DialogText.ConfirmOverwrite(files, mode),
-                        AppConfig.AppName + " — 危险操作确认",
-                        MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
-                    if (a1 != DialogResult.Yes) { ok = false; return; }
-
-                    DialogResult a2 = MessageBox.Show(this, DialogText.ConfirmSecond(files.Count),
-                        AppConfig.AppName + " — 再次确认",
-                        MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
-                    ok = (a2 == DialogResult.Yes);
-                }
-                else
-                {
-                    DialogResult ans = MessageBox.Show(this, DialogText.ConfirmRun(files, mode),
-                        AppConfig.AppName, MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-                    ok = (ans == DialogResult.Yes);
-                }
+                ok = MessageBox.Show(this, DialogText.ConfirmOverwrite(files, mode),
+                    AppConfig.AppName + " — 危险操作确认",
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes;
             });
             return ok;
         }
@@ -892,11 +799,11 @@ namespace FixVideoTimeLine
         {
             Ui(delegate
             {
-                // Marquee 动画会持续重绘，补画文字会被盖住，因此扫描期一律清空
-                if (_pgSkin != null) _pgSkin.ClearText();
-                _pgBar.Style = scanning ? ProgressBarStyle.Marquee : ProgressBarStyle.Blocks;
+                // 扫描期：进度条滚动动画（不显示文字）
+                _pgBar.ClearText();
+                _pgBar.SetMarquee(scanning);
                 if (!scanning) _pgBar.Value = 0;
-                if (!string.IsNullOrEmpty(status)) _lblStatus.Text = status;
+                if (!string.IsNullOrEmpty(status) && _lblStatus != null) _lblStatus.Text = status;
             });
         }
 
@@ -909,8 +816,8 @@ namespace FixVideoTimeLine
             try { OutputPlanner.SweepStaleTemp(); } catch { }
 
             string modeLabel = mode == OutputMode.SameDirectory
-                ? "同目录加 _genpts 后缀（源文件不变）"
-                : (overwrite ? "覆盖原文件（成功后直接替换，不可恢复）" : AppConfig.OutSubDir + " 子目录（源文件不变）");
+                ? "同文件夹加 _genpts 后缀（源文件不变）"
+                : (overwrite ? "覆盖原文件（成功后直接替换，不可恢复）" : AppConfig.OutSubDir + " 子文件夹（源文件不变）");
             Log.Open();
             Log.Info(string.Format(CultureInfo.InvariantCulture, "===== {0} v{1} 开始 =====", AppConfig.AppName, AppConfig.AppVer));
             Log.Info("日志文件：" + Log.FilePath);
@@ -955,7 +862,7 @@ namespace FixVideoTimeLine
                     Log.Step(DialogText.BlockHead(idx + 1, files.Count, file));
                     AppendSeparator(DialogText.BlockHead(idx + 1, files.Count, file));
 
-                    // 非覆盖模式下工作文件不应等于源文件（genpts 子目录 / 主名加 _genpts），保险再拦一次
+                    // 非覆盖模式下工作文件不应等于源文件（FFoutput 子目录 / 主名加 _genpts），保险再拦一次
                     if (!overwrite && string.Equals(workFile, file, StringComparison.OrdinalIgnoreCase))
                     {
                         Log.Err("输出路径与源文件相同，已跳过");
@@ -1075,7 +982,7 @@ namespace FixVideoTimeLine
                                 catch (Exception pex)
                                 {
                                     preserveInTemp = true;
-                                    Log.Warn("修复结果转入 recovery 目录失败（保留在 temp）：" + pex.Message);
+                                    Log.Warn("修复结果转入 recovery 文件夹失败（保留在 temp）：" + pex.Message);
                                     keptPath = workFile;
                                 }
                                 Log.Err("替换原文件失败：" + cex.Message);
@@ -1198,7 +1105,8 @@ namespace FixVideoTimeLine
                         "===== 处理结束：成功 {0} · 失败 {1} · 跳过 {2} · 其中降级成功 {3} · 空间不足跳过 {4} =====",
                         okCount, failCount, skipCount, degradedCount, spaceSkipCount));
 
-                    ShowSummary(okCount, failCount, skippedTotal, degradedCount, spaceSkipCount, failStats);
+                    if (!string.IsNullOrEmpty(_lastOutputDir)) AppendSummaryItem("    输出位置：" + _lastOutputDir);
+                    AppendSummaryItem("    完整清单见日志文件：" + Log.FilePath);
                 }
             }
             catch (OperationCanceledException)
@@ -1213,7 +1121,6 @@ namespace FixVideoTimeLine
                 Log.Err(ex.ToString());
                 AppendError("程序错误：" + ex.Message);
                 SetStatus("出错");
-                UiMessage(ex.Message, MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             finally
             {
@@ -1296,43 +1203,6 @@ namespace FixVideoTimeLine
             AppendSummaryItem("    详细文件列表见日志文件。");
         }
 
-        private void ShowSummary(int okCount, int failCount, int skipCount, int degradedCount,
-            int spaceSkipCount, Dictionary<string, List<FailureKind>> failStats)
-        {
-            var extra = new List<string>();
-            if (degradedCount > 0)
-                extra.Add(string.Format(CultureInfo.InvariantCulture, "其中 {0} 个为增强失败后降级完成", degradedCount));
-            if (spaceSkipCount > 0)
-                extra.Add(string.Format(CultureInfo.InvariantCulture, "跳过中有 {0} 个因磁盘空间不足", spaceSkipCount));
-
-            string head = string.Format(CultureInfo.InvariantCulture,
-                "处理结束：成功 {0} · 失败 {1} · 跳过 {2}。", okCount, failCount, skipCount);
-            if (extra.Count > 0) head += "\r\n" + string.Join("\r\n", extra.ToArray());
-
-            if (failCount == 0)
-            {
-                UiMessage(DialogText.SummaryOk(okCount, degradedCount, skipCount, _lastOutputDir, Log.FilePath),
-                    MessageBoxButtons.OK, MessageBoxIcon.Information);
-            }
-            else
-            {
-                // 按原因分组的条数（不罗列文件）
-                var byKind = new Dictionary<FailureKind, int>();
-                if (failStats != null)
-                {
-                    foreach (KeyValuePair<string, List<FailureKind>> kv in failStats)
-                    {
-                        FailureKind k = (kv.Value != null && kv.Value.Count > 0) ? kv.Value[0] : FailureKind.Other;
-                        int c;
-                        byKind.TryGetValue(k, out c);
-                        byKind[k] = c + 1;
-                    }
-                }
-                UiMessage(DialogText.SummaryFail(head, byKind, Log.FilePath),
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
-        }
-
         private static string FormatSize(long bytes)
         {
             if (bytes < 0) return "未知";
@@ -1378,12 +1248,12 @@ namespace FixVideoTimeLine
             if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
             {
                 try { System.Diagnostics.Process.Start("explorer.exe", "\"" + dir + "\""); }
-                catch (Exception ex) { AppendError("打开目录失败：" + ex.Message); }
+                catch (Exception ex) { AppendError("打开文件夹失败：" + ex.Message); }
             }
             else
             {
-                MessageBox.Show("还没有可打开的输出目录。", AppConfig.AppName,
-                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                AppendWarn("还没有可打开的输出文件夹（请先完成一次修复）。");
+                SetStatus("还没有可打开的输出文件夹");
             }
         }
 

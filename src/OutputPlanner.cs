@@ -54,7 +54,7 @@ namespace FixVideoTimeLine
         /// 保持原扩展名以保证容器一致。如 X:\clips\sub\a.mp4 -&gt; &lt;运行目录&gt;\temp\2a1f...4390.mp4。
         /// 用完整路径而非仅文件名做输入，避免不同目录下的同名文件算出一致的临时名；
         /// 定长 32 字符也让临时路径彻底摆脱 Windows 260 字符上限的困扰。
-        /// 其余模式：工作文件即最终文件（子目录模式会确保 genpts 目录存在）。
+        /// 其余模式：工作文件即最终文件（子目录模式会确保 FFoutput 目录存在）。
         /// </summary>
         public static string WorkingPath(string inputFile, OutputMode mode)
         {
@@ -116,7 +116,7 @@ namespace FixVideoTimeLine
 
         /// <summary>
         /// 是否为本程序生成的成品（扫描文件夹时应排除）：
-        /// 位于任意 genpts 目录内，或主文件名以 _genpts 结尾（同目录输出的成品）。
+        /// 位于任意 FFoutput 目录内，或主文件名以 _genpts 结尾（同目录输出的成品）。
         /// 注意：用户显式点名的文件不做此排除（见 InputScanner）。
         /// </summary>
         public static bool IsGeneratedFile(string fullPath)

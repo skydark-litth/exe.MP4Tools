@@ -36,8 +36,8 @@ namespace FixVideoTimeLine
         public static string ModeLabel(OutputMode mode)
         {
             if (mode == OutputMode.Overwrite) return "覆盖原文件（不可恢复）";
-            if (mode == OutputMode.SameDirectory) return "与源文件同目录（文件名加 _genpts）";
-            return "输出到 " + AppConfig.OutSubDir + " 子目录";
+            if (mode == OutputMode.SameDirectory) return "与源文件同文件夹（文件名加 _genpts）";
+            return "输出到 " + AppConfig.OutSubDir + " 子文件夹";
         }
 
         /// <summary>输出位置的简短描述：只说明规则，必要时给一个示例目录，不罗列文件。</summary>
@@ -47,15 +47,15 @@ namespace FixVideoTimeLine
                 return "输出位置：原文件所在位置，文件名不变（内容被修复结果替换）。";
 
             string tail = mode == OutputMode.SameDirectory
-                ? "与各源文件同目录，主文件名后加 _genpts。"
-                : "在源文件所在目录下新建 " + AppConfig.OutSubDir + " 子目录，文件名与源文件相同。";
+                ? "与各源文件同文件夹，主文件名后加 _genpts。"
+                : "在源文件所在文件夹下新建 " + AppConfig.OutSubDir + " 子文件夹，文件名与源文件相同。";
 
             string common = CommonDirectory(files);
             if (common == null) return "输出位置：" + tail;
 
             string dir = EllipsizePath(common, 46);
             if (mode == OutputMode.SubDirectory) dir = dir.TrimEnd('\\', '/') + "\\" + AppConfig.OutSubDir;
-            return "输出位置：" + tail + "\r\n示例目录：" + dir;
+            return "输出位置：" + tail + "\r\n示例文件夹：" + dir;
         }
 
         /// <summary>所有文件是否同处一个目录；是则返回该目录，否则返回 null。</summary>

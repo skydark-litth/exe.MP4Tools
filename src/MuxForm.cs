@@ -9,6 +9,8 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 
+using FormNewUI;
+
 namespace FixVideoTimeLine
 {
     /// <summary>视频混流窗口：轨级混流（mux）与多视频合并（concat）两种模式，纯 stream copy + 时间轴重编。</summary>
@@ -17,26 +19,29 @@ namespace FixVideoTimeLine
         private RadioButton _modeMux, _modeConcat;
         private Label _lblModeDesc;
         private DataGridView _dgvFiles, _dgvTracks;
-        private Button _btnAddFile, _btnAddDir, _btnDelFile, _btnUpFile, _btnDownFile, _btnClearFiles;
-        private Button _btnUpTrack, _btnDownTrack;
-        private TextBox _txtTarget;
-        private Button _btnResetTarget;
+        private Button _btnAddFile, _btnAddDir, _btnDelFile, _btnUpFile, _btnDownFile;
+        private Button _btnUpTrack, _btnDownTrack, _btnSelectAllTracks, _btnOpenOut;
+        private UiText _txtTarget;
+        private Button _btnBrowseTarget;
         private Label _lblContainer;
         private Button _btnStart, _btnStop;
         private CheckBox _chkKeepCache;
         private Font _boldFont;
         private Font _monoFont;
-        private ComboBox _cmbProfile;
+        private UiCombo _cmbProfile;
         private Label _lblProfile;
-        private ProgressBar _progress;
-        private ProgressBarSkin _progressSkin;
+        private UiProgressBar _progress;
         private Label _lblProgress;
         private RichTextBox _txtLog;
+        private Panel _logBox;
 
         private readonly List<MuxFileInfo> _files = new List<MuxFileInfo>();
         private readonly List<MuxTrack> _tracks = new List<MuxTrack>();
         private bool _targetManual;
+        private string _lastOkTarget;   // 最近一次混流成功的目标文件（完成后「打开输出文件夹」可用）
         private bool _uiLoading;
+        private bool _autoSwitchedConcat;   // 当前「多视频合并」是否由勾选 ≥2 条视频轨自动切入（取消到不足 2 条时自动切回混流）
+        private bool _switchingMode;        // 程序内部切换模式（避免把自动标记误清）
         private volatile bool _running;
         private volatile bool _stopRequested;
         private Process _proc;
@@ -48,11 +53,20 @@ namespace FixVideoTimeLine
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
-            ClientSize = new Size(1200, 760);
+            ClientSize = new Size(1200, 702);
             Font = new Font("Microsoft YaHei UI", 9f);
             AllowDrop = true;
             InitializeUi();
-            DpiScaling.Apply(this);
+            // 卡片式分组：子控件整体下移让出卡片内标题区（须在 UiDpi 之前，逻辑像素）
+            UiTheme.SkinAllGroupsAsCards(this);
+            UiDpi.Apply(this);
+            // Win11 浅色外观：窗体底色 + 圆角卡片分组 + 圆角按钮/复选单选自绘 + DWM 圆角与 Mica
+            UiTheme.Apply(this);
+            UiTheme.MakePrimary(_btnStart);
+            UiTheme.NormalizePanelBacks(this);
+            UiTheme.SkinGrid(_dgvFiles);
+            UiTheme.SkinGrid(_dgvTracks);
+            UiTheme.SkinRecursive(this);
             LayoutRunButtons();
             DpiChanged += delegate
             {
@@ -113,38 +127,41 @@ namespace FixVideoTimeLine
 
         private void InitializeUi()
         {
-            var gMode = MakeGroup("模式", 8, 8, 1184, 60);
+            var gMode = MakeGroup("", 8, 8, 1184, 44);
             _modeMux = new RadioButton();
             _modeMux.Text = "轨级混流（mux）";
-            _modeMux.Location = new Point(14, 24);
+            _modeMux.Location = new Point(14, 6);
             _modeMux.Size = new Size(160, 24);
             _modeMux.Checked = true;
             _modeMux.CheckedChanged += delegate { OnModeChanged(); };
             gMode.Controls.Add(_modeMux);
             _modeConcat = new RadioButton();
             _modeConcat.Text = "多视频合并（concat）";
-            _modeConcat.Location = new Point(184, 24);
+            _modeConcat.Location = new Point(184, 6);
             _modeConcat.Size = new Size(190, 24);
             _modeConcat.CheckedChanged += delegate { OnModeChanged(); };
             gMode.Controls.Add(_modeConcat);
-            _lblModeDesc = MakeLabel("", 390, 24, 420, 24, gMode);
-            _lblModeDesc.ForeColor = Color.FromArgb(0x66, 0x66, 0x66);
-            // 合并模式下参数不一致时使用的编码配置组（取「视频重编码」窗口「配置」页已保存的配置组）
-            _lblProfile = MakeLabel("编码配置组：", 820, 24, 84, 24, gMode);
-            _cmbProfile = new ComboBox();
+            // 编码配置组（合并模式下参数不一致时使用；取「视频重编码」窗口「配置」页已保存的配置组）放在模式区右侧，平时隐藏也不留空档
+            _lblProfile = MakeLabel("编码配置组：", 760, 5, 96, 26, gMode);
+            _lblProfile.TextAlign = ContentAlignment.MiddleLeft;   // 与左侧说明文字一致：垂直居中
+            _cmbProfile = new UiCombo();
             _cmbProfile.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbProfile.Location = new Point(906, 23);
-            _cmbProfile.Size = new Size(262, 26);
+            _cmbProfile.Location = new Point(860, 5);
+            _cmbProfile.Size = new Size(UiTheme.ComboWidth, 26);
             _cmbProfile.DropDown += delegate { LoadProfileCombo(); };
             _cmbProfile.SelectedIndexChanged += delegate { if (!_uiLoading) { UpdateTarget(!_targetManual); UpdateButtons(); } };
             gMode.Controls.Add(_cmbProfile);
             _lblProfile.Visible = false;
             _cmbProfile.Visible = false;
             LoadProfileCombo();
+            // 模式说明文字紧跟模式单选右侧（固定 384..754），两种模式文案均完整显示；右侧留给按需出现的编码配置组（760..1020）
+            _lblModeDesc = MakeLabel("勾选轨道按序封装成一个文件（stream copy）", 384, 6, 370, 24, gMode);
+            _lblModeDesc.TextAlign = ContentAlignment.MiddleLeft;
+            _lblModeDesc.ForeColor = Color.FromArgb(0x66, 0x66, 0x66);
 
-            var gSrc = MakeGroup("源文件与轨道", 8, 76, 1184, 366);
-            MakeLabel("文件列表（按顺序）", 14, 20, 406, 22, gSrc);
-            _dgvFiles = MakeGrid(14, 44, 406, 264, gSrc);
+            var gSrc = MakeGroup("", 8, 60, 1184, 366);
+            MakeLabel("文件列表（按顺序）", 14, 2, 406, 22, gSrc);
+            _dgvFiles = MakeGrid(14, 28, 406, 290, gSrc);
             _dgvFiles.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
             _dgvFiles.MultiSelect = true;
             _dgvFiles.AllowUserToAddRows = false;
@@ -153,116 +170,167 @@ namespace FixVideoTimeLine
             AddColumn(_dgvFiles, "序号", 48);
             AddColumn(_dgvFiles, "文件名", 190);
             AddColumn(_dgvFiles, "时长", 76);
-            AddColumn(_dgvFiles, "容器", 84);
-            _btnAddFile = MakeButton("添加文件…", 14, 318, 92, 32, gSrc);
+            AddColumn(_dgvFiles, "容器", 92);
+            UiGrid.EnableLastColumnDrag(_dgvFiles);
+            UiGrid.MarkLastColumn(_dgvFiles);
+            UiGrid.EnableLastColumnFit(_dgvFiles, 60);
+            // 文件列表与轨道列表按钮行统一下端对齐（两表底边同为 318，按钮 y=326 高 32，底部 358 与卡片底 12 留白）
+            _btnAddFile = MakeButton("添加文件…", 14, 326, 92, 32, gSrc);
             _btnAddFile.Click += delegate { OnPickFiles(); };
-            _btnAddDir = MakeButton("添加文件夹…", 112, 318, 104, 32, gSrc);
+            _btnAddDir = MakeButton("添加文件夹…", 112, 326, 104, 32, gSrc);
             _btnAddDir.Click += delegate { OnPickDir(); };
-            _btnDelFile = MakeButton("删除选中", 222, 318, 84, 32, gSrc);
+            _btnDelFile = MakeButton("删除选中", 222, 326, 84, 32, gSrc);
             _btnDelFile.Click += delegate { OnDeleteFiles(); };
-            _btnUpFile = MakeButton("上移", 312, 318, 50, 32, gSrc);
+            _btnUpFile = MakeButton("上移", 312, 326, 50, 32, gSrc);
             _btnUpFile.Click += delegate { OnMoveFile(-1); };
-            _btnDownFile = MakeButton("下移", 368, 318, 50, 32, gSrc);
+            _btnDownFile = MakeButton("下移", 368, 326, 50, 32, gSrc);
             _btnDownFile.Click += delegate { OnMoveFile(1); };
-            MakeLabel("轨道列表（勾选输出轨，上下移决定输出轨顺序）", 432, 20, 738, 22, gSrc);
-            _dgvTracks = MakeGrid(432, 44, 738, 264, gSrc);
+            MakeLabel("轨道列表（勾选输出轨，上下移决定输出轨顺序）", 432, 2, 738, 22, gSrc);
+            _dgvTracks = MakeGrid(432, 26, 738, 292, gSrc);
             _dgvTracks.AllowUserToAddRows = false;
             _dgvTracks.ReadOnly = true;
             _dgvTracks.RowHeadersVisible = false;
             _dgvTracks.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
             AddCheckColumn(_dgvTracks, "输出", 48);
             AddColumn(_dgvTracks, "来源文件", 150);
-            AddColumn(_dgvTracks, "轨道说明", 500);
+            AddColumn(_dgvTracks, "轨道说明", 540);
+            UiGrid.EnableLastColumnDrag(_dgvTracks);
+            UiGrid.MarkLastColumn(_dgvTracks);
+            UiGrid.EnableLastColumnFit(_dgvTracks, 120);
+            // 选择变化即时刷新按钮状态（删除选中/上移/下移/全选的禁用逻辑依赖当前选中集合）
+            _dgvFiles.SelectionChanged += delegate { if (_uiLoading || _btnStart == null) return; UpdateButtons(); };
+            _dgvTracks.SelectionChanged += delegate { if (_uiLoading || _btnStart == null) return; UpdateButtons(); };
+            // 文件列表与轨道列表之间的灰色细分隔线（两表间隙 420..432，线居中于 x=426，纵跨列表与按钮行 26..358）
+            var listSep = new Panel();
+            listSep.Location = new Point(426, 26);
+            listSep.Size = new Size(1, 332);
+            listSep.BackColor = UiTheme.Divider;
+            gSrc.Controls.Add(listSep);
             _dgvTracks.CellClick += delegate(object s, DataGridViewCellEventArgs e)
             {
-                if (_uiLoading || e.RowIndex < 0 || e.ColumnIndex != 0) return;
+                if (_uiLoading || _running || e.RowIndex < 0 || e.ColumnIndex != 0) return;
                 bool next = !Convert.ToBoolean(_dgvTracks.Rows[e.RowIndex].Cells[0].Value);
                 _dgvTracks.Rows[e.RowIndex].Cells[0].Value = next;
                 if (e.RowIndex < _tracks.Count) _tracks[e.RowIndex].Selected = next;
                 if (next && IsMuxMode && SelectedVideoTrackCount() >= 2)
                 {
                     // 勾选两条及以上视频轨时自动切换为多视频合并（concat）
-                    _modeConcat.Checked = true;
+                    _autoSwitchedConcat = true;
+                    _switchingMode = true;
+                    try { _modeConcat.Checked = true; }
+                    finally { _switchingMode = false; }
                     AppendLog(Color.FromArgb(0xB0, 0x50, 0x00),
                         "已勾选 " + SelectedVideoTrackCount() + " 条视频轨，自动切换为「多视频合并（concat）」");
                     return;
                 }
+                if (!next && !IsMuxMode && _autoSwitchedConcat && SelectedVideoTrackCount() < 2)
+                {
+                    // 自动切入合并后，取消勾选到不足 2 条视频轨时自动切回轨级混流
+                    _autoSwitchedConcat = false;
+                    _switchingMode = true;
+                    try { _modeMux.Checked = true; }
+                    finally { _switchingMode = false; }
+                    AppendLog(Color.FromArgb(0xB0, 0x50, 0x00),
+                        "已取消勾选，选中视频轨不足 2 条，自动切回「轨级混流（mux）」");
+                    return;
+                }
                 UpdateTarget(false);
             };
-            _btnUpTrack = MakeButton("轨道上移", 432, 318, 92, 32, gSrc);
+            // 轨道列表按钮组右对齐到列表右缘（432+738=1170）：全选、上移、下移
+            _btnSelectAllTracks = MakeButton("全选", 1008, 326, 50, 32, gSrc);
+            _btnSelectAllTracks.Click += delegate { OnSelectAllTracks(); };
+            _btnUpTrack = MakeButton("上移", 1064, 326, 50, 32, gSrc);
             _btnUpTrack.Click += delegate { OnMoveTrack(-1); };
-            _btnDownTrack = MakeButton("轨道下移", 532, 318, 92, 32, gSrc);
+            _btnDownTrack = MakeButton("下移", 1120, 326, 50, 32, gSrc);
             _btnDownTrack.Click += delegate { OnMoveTrack(1); };
-            _btnClearFiles = MakeButton("清空", 634, 318, 80, 32, gSrc);
-            _btnClearFiles.Click += delegate { OnClearFiles(); };
-            _lblContainer = MakeLabel("", 726, 324, 440, 22, gSrc);
+            // 容器说明文字：右缘贴到「全选」按钮左侧（1002），与按钮行同行
+            _lblContainer = MakeLabel("", 432, 332, 570, 22, gSrc);
+            _lblContainer.TextAlign = ContentAlignment.MiddleRight;
             _lblContainer.ForeColor = Color.FromArgb(0x66, 0x66, 0x66);
 
-            var gOut = MakeGroup("输出", 8, 450, 1184, 76);
-            MakeLabel("目标文件：", 14, 28, 76, 24, gOut);
-            _txtTarget = new TextBox();
-            _txtTarget.Location = new Point(94, 24);
+            var gOut = MakeGroup("", 8, 434, 1184, 54);
+            MakeLabel("目标文件：", 14, 19, 76, 24, gOut).TextAlign = ContentAlignment.MiddleLeft;
+            _txtTarget = new UiText();
+            _txtTarget.Location = new Point(94, 18);
             _txtTarget.Size = new Size(986, 26);
             gOut.Controls.Add(_txtTarget);
             _txtTarget.TextChanged += delegate { if (!_uiLoading) _targetManual = true; };
-            _btnResetTarget = MakeButton("恢复默认", 1090, 22, 80, 30, gOut);
-            _btnResetTarget.Click += delegate { _targetManual = false; UpdateTarget(true); };
+            _btnBrowseTarget = MakeButton("浏览…", 1090, 16, 80, 30, gOut);
+            _btnBrowseTarget.Click += delegate { OnBrowseTarget(); };
 
-            var gRun = MakeGroup("执行", 8, 534, 1184, 218);
+            var gRun = MakeGroup("", 8, 496, 1184, 198);
             // 操作按钮统一风格：按钮靠右集中、主操作加粗（与重编码窗口操作条一致）
             _boldFont = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
-            _btnStart = MakeButton("开始混流", 14, 20, 110, 34, gRun);
+            _btnStart = MakeButton("开始混流", 14, 6, 110, 34, gRun);
             _btnStart.Font = _boldFont;
             _btnStart.Click += delegate { OnStart(); };
-            _btnStop = MakeButton("停止", 14, 20, 110, 34, gRun);
+            _btnStop = MakeButton("停止", 14, 6, 110, 34, gRun);
             _btnStop.Click += delegate { _stopRequested = true; };
             _btnStop.Enabled = false;
+            // 打开输出文件夹：最右；混流全部完成后才可用（与截取/分离窗一致）
+            _btnOpenOut = MakeButton("打开输出文件夹", 14, 6, 124, 34, gRun);
+            _btnOpenOut.Enabled = false;
+            _btnOpenOut.Click += delegate { OnOpenOutFolder(); };
             // 合并重编码失败/停止时保留已完成分段，重试时可复用（默认勾选）
             _chkKeepCache = new CheckBox();
             _chkKeepCache.Text = "失败后保留已完成分段以便重试";
-            _chkKeepCache.Location = new Point(14, 24);
+            _chkKeepCache.Location = new Point(14, 12);
             _chkKeepCache.Size = new Size(360, 26);
             _chkKeepCache.Checked = true;
             gRun.Controls.Add(_chkKeepCache);
             gRun.Resize += delegate { LayoutRunButtons(); };
             LayoutRunButtons();
-            _progress = new ProgressBar();
-            _progress.Location = new Point(14, 64);
+            _progress = new UiProgressBar();
+            _progress.Location = new Point(14, 48);
             _progress.Size = new Size(1156, 26);
             _progress.Minimum = 0;
             _progress.Maximum = 100;
             gRun.Controls.Add(_progress);
             // 进度条统一风格：文字绘制在条形内部（与修复/重编码/截取一致），百分比另在下方状态行展示
             _monoFont = new Font("Consolas", 9f);
-            _progressSkin = new ProgressBarSkin(_progress, _monoFont);
-            _progressSkin.SetText("总进度：0%", null);
-            _lblProgress = MakeLabel("就绪", 14, 96, 1156, 22, gRun);
+            _progress.TextFont = Font;
+            _progress.SetText("总进度：0%", null);
+            // 日志区（含状态行）：状态文字放进圆角框内顶部，框外不再有游离文字
+            _logBox = new Panel();
+            _logBox.Location = new Point(14, 80);
+            _logBox.Size = new Size(1156, 102);
+            _logBox.BackColor = Color.White;
+            gRun.Controls.Add(_logBox);
+            UiTheme.MakeInputBox(_logBox);
+
+            _lblProgress = MakeLabel("就绪", 10, 4, 1136, 18, _logBox);
             _lblProgress.ForeColor = Color.FromArgb(0x55, 0x55, 0x55);
+            _lblProgress.TextAlign = ContentAlignment.MiddleLeft;
+            _lblProgress.AutoEllipsis = true;
+            _lblProgress.BackColor = Color.White;
+
             _txtLog = new RichTextBox();
-            _txtLog.Location = new Point(14, 124);
-            _txtLog.Size = new Size(1156, 80);
+            _txtLog.Location = new Point(2, 24);
+            _txtLog.Size = new Size(_logBox.Width - 4, _logBox.Height - 26);
             _txtLog.ReadOnly = true;
-            _txtLog.BorderStyle = BorderStyle.FixedSingle;
             _txtLog.BackColor = Color.White;
-            _txtLog.Font = new Font("Microsoft YaHei UI", 8.5f);
+            _txtLog.BorderStyle = BorderStyle.None;
+            _txtLog.Font = new Font("Microsoft YaHei UI", 9f);   // 工作日志区字体全程序统一（与重编码页一致）
             _txtLog.ScrollBars = RichTextBoxScrollBars.Vertical;
-            gRun.Controls.Add(_txtLog);
+            _txtLog.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+            _logBox.Controls.Add(_txtLog);
 
             UpdateModeUi();
             UpdateButtons();
         }
 
-        /// <summary>执行区按钮靠右排列：停止 ← 开始混流（按组内当前客户区宽度右对齐，右端留 14 逻辑像素边距）。</summary>
+        /// <summary>执行区按钮靠右排列：打开输出文件夹 ← 停止 ← 开始混流（按组内当前客户区宽度右对齐，右端留 14 逻辑像素边距）。</summary>
         private void LayoutRunButtons()
         {
-            if (_btnStart == null || _btnStop == null) return;
+            if (_btnStart == null || _btnStop == null || _btnOpenOut == null) return;
             Control g = _btnStart.Parent;
             if (g == null) return;
             int pad = g.LogicalToDeviceUnits(14);
             int gap = g.LogicalToDeviceUnits(10);
             int right = g.ClientSize.Width - pad;
             int y = _btnStart.Top;
-            _btnStop.Location = new Point(right - _btnStop.Width, y);
+            _btnOpenOut.Location = new Point(right - _btnOpenOut.Width, y);
+            _btnStop.Location = new Point(_btnOpenOut.Left - gap - _btnStop.Width, y);
             _btnStart.Location = new Point(_btnStop.Left - gap - _btnStart.Width, y);
         }
 
@@ -279,6 +347,7 @@ namespace FixVideoTimeLine
             g.RowHeadersVisible = false;
             g.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.None;
             g.RowTemplate.Height = g.LogicalToDeviceUnits(24);
+            g.AllowUserToResizeColumns = true;   // 列标题可横向拖动改变列宽
             parent.Controls.Add(g);
             return g;
         }
@@ -313,13 +382,14 @@ namespace FixVideoTimeLine
             {
                 DataGridView g = grids[i];
                 if (g == null) continue;
-                g.ColumnHeadersHeight = g.LogicalToDeviceUnits(26);
-                g.RowTemplate.Height = g.LogicalToDeviceUnits(24);
+                g.ColumnHeadersHeight = g.LogicalToDeviceUnits(32);
+                g.RowTemplate.Height = g.LogicalToDeviceUnits(28);
                 for (int j = 0; j < g.Columns.Count; j++)
                 {
                     object tag = g.Columns[j].Tag;
                     if (tag is int) g.Columns[j].Width = g.LogicalToDeviceUnits((int)tag);
                 }
+                UiGrid.FitLastColumn(g, i == 0 ? 60 : 120);
             }
         }
 
@@ -328,9 +398,12 @@ namespace FixVideoTimeLine
         private void OnModeChanged()
         {
             if (_lblModeDesc == null || _dgvTracks == null || _txtTarget == null) return;
+            // 用户手动切换模式时清除「自动切入合并」标记
+            if (!_switchingMode) _autoSwitchedConcat = false;
             _lblModeDesc.Text = IsMuxMode
                 ? "勾选轨道按序封装成一个文件（stream copy）"
                 : "按文件顺序拼接；参数不一致时按配置组重编码后合并";
+            if (!IsMuxMode && !_switchingMode) AutoSelectAllTracks();
             UpdateModeUi();
             UpdateTarget(true);
             UpdateButtons();
@@ -373,23 +446,17 @@ namespace FixVideoTimeLine
         private void UpdateProfileUi()
         {
             if (_lblProfile == null || _cmbProfile == null) return;
-            bool show = NeedConcatReencode();
+            // 多视频合并模式下配置组恒显示（供用户随时选择；参数一致时仅作预选，不参与无损合并）
+            bool show = !IsMuxMode;
             _lblProfile.Visible = show;
             _cmbProfile.Visible = show;
-            if (_chkKeepCache != null) _chkKeepCache.Visible = show;
-            // 配置组可见时说明文字标签收窄，避免与下拉框重叠（按设备像素换算，不再改 Left，保持 DPI 缩放后的位置）
-            if (_lblModeDesc != null)
-                _lblModeDesc.Width = DpiScaling.S(_lblModeDesc, show ? 410 : 780);
+            if (_chkKeepCache != null) _chkKeepCache.Visible = show && NeedConcatReencode();
+            if (show && _cmbProfile.Items.Count == 0) LoadProfileCombo();
         }
 
         private void UpdateModeUi()
         {
-            bool mux = IsMuxMode;
-            _dgvTracks.Enabled = mux;
-            _btnUpTrack.Enabled = mux;
-            _btnDownTrack.Enabled = mux;
-            _btnUpFile.Enabled = !mux;
-            _btnDownFile.Enabled = !mux;
+            // 两个列表的上移/下移在两种模式下都可用（由 UpdateButtons 按选中状态与越界情况启用）
             UpdateProfileUi();
         }
 
@@ -409,17 +476,20 @@ namespace FixVideoTimeLine
             _btnAddFile.Enabled = !busy;
             _btnAddDir.Enabled = !busy;
             _btnDelFile.Enabled = !busy && _dgvFiles.SelectedRows.Count > 0;
-            _btnClearFiles.Enabled = !busy && _files.Count > 0;
-            _btnUpFile.Enabled = !busy && !IsMuxMode && _dgvFiles.SelectedRows.Count == 1 && _dgvFiles.SelectedRows[0].Index > 0;
-            _btnDownFile.Enabled = !busy && !IsMuxMode && _dgvFiles.SelectedRows.Count == 1
-                && _dgvFiles.SelectedRows[0].Index < _dgvFiles.Rows.Count - 1;
-            _btnUpTrack.Enabled = !busy && IsMuxMode && _dgvTracks.SelectedRows.Count == 1 && _dgvTracks.SelectedRows[0].Index > 0;
-            _btnDownTrack.Enabled = !busy && IsMuxMode && _dgvTracks.SelectedRows.Count == 1
-                && _dgvTracks.SelectedRows[0].Index < _dgvTracks.Rows.Count - 1;
-            _btnResetTarget.Enabled = !busy;
+            // 上移/下移按选中集合计算：只要存在「可移动的选中行」（未压边界）即启用，支持多选
+            bool[] selF = SelectionMap(_dgvFiles, _files.Count);
+            _btnUpFile.Enabled = !busy && CanShift(selF, -1);
+            _btnDownFile.Enabled = !busy && CanShift(selF, 1);
+            bool[] selT = SelectionMap(_dgvTracks, _tracks.Count);
+            _btnUpTrack.Enabled = !busy && CanShift(selT, -1);
+            _btnDownTrack.Enabled = !busy && CanShift(selT, 1);
+            _btnSelectAllTracks.Enabled = !busy && _tracks.Count > 0;
+            _btnBrowseTarget.Enabled = !busy;
+            _btnOpenOut.Enabled = !busy && !string.IsNullOrEmpty(_lastOkTarget);
             _txtTarget.ReadOnly = busy;
             _modeMux.Enabled = !busy;
             _modeConcat.Enabled = !busy;
+            _dgvTracks.Enabled = !busy;
             if (_chkKeepCache != null) _chkKeepCache.Enabled = !busy;
         }
 
@@ -427,7 +497,7 @@ namespace FixVideoTimeLine
         {
             int p = Math.Min(100, Math.Max(0, pct));
             try { _progress.Value = p; } catch { }
-            if (_progressSkin != null) _progressSkin.SetText("总进度：" + p.ToString(CultureInfo.InvariantCulture) + "%", null);
+            _progress.SetText("总进度：" + p.ToString(CultureInfo.InvariantCulture) + "%", null);
             if (_lblProgress != null) _lblProgress.Text = _progressNote + " " + p.ToString(CultureInfo.InvariantCulture) + "%";
         }
 
@@ -435,6 +505,7 @@ namespace FixVideoTimeLine
 
         private void AppendLog(Color c, string text)
         {
+            Log.Ui(c, text);
             if (_txtLog == null || IsDisposed || Disposing) return;
             try
             {
@@ -713,40 +784,177 @@ namespace FixVideoTimeLine
             UpdateButtons();
         }
 
-        private void OnClearFiles()
+        /// <summary>打开最近一次混流成功的目标文件所在文件夹（不存在时日志提示）。</summary>
+        private void OnOpenOutFolder()
         {
-            if (_running) return;
-            _files.Clear();
-            _tracks.Clear();
-            RefreshGrids();
-            UpdateTarget(true);
+            string dir = "";
+            try
+            {
+                string t = _lastOkTarget;
+                if (!string.IsNullOrEmpty(t)) dir = Path.GetDirectoryName(t) ?? "";
+            }
+            catch { }
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
+            {
+                AppendLog(Color.FromArgb(0xB0, 0x50, 0x00), "输出文件夹不存在" + (dir.Length > 0 ? "：" + dir : ""));
+                return;
+            }
+            try { System.Diagnostics.Process.Start("explorer.exe", "\"" + dir + "\""); } catch { }
+        }
+
+        /// <summary>浏览指定输出文件的位置与文件名（SaveFileDialog，确认后写回目标框）。</summary>
+        private void OnBrowseTarget()
+        {
+            using (var dlg = new SaveFileDialog())
+            {
+                dlg.Title = "指定输出文件";
+                dlg.OverwritePrompt = false;
+                dlg.Filter = "MP4 视频|*.mp4|MKV 视频|*.mkv|所有文件|*.*";
+                string cur = _txtTarget.Text.Trim();
+                try
+                {
+                    if (cur.Length > 0)
+                    {
+                        dlg.FileName = Path.GetFileName(cur);
+                        string d = Path.GetDirectoryName(cur);
+                        if (Directory.Exists(d)) dlg.InitialDirectory = d;
+                    }
+                }
+                catch { }
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                _uiLoading = true;
+                try { _txtTarget.Text = dlg.FileName; }
+                finally { _uiLoading = false; }
+                _targetManual = true;
+                UpdateTarget(false);
+                UpdateButtons();
+            }
+        }
+
+        private static bool[] SelectionMap(DataGridView g, int count)
+        {
+            bool[] sel = new bool[count];
+            for (int i = 0; i < g.SelectedRows.Count; i++)
+            {
+                int idx = g.SelectedRows[i].Index;
+                if (idx >= 0 && idx < count) sel[idx] = true;
+            }
+            return sel;
+        }
+
+        /// <summary>是否存在可移动的选中行：上移需有选中行且其上一行未被选中（下移对称）。</summary>
+        private static bool CanShift(bool[] sel, int delta)
+        {
+            int n = sel.Length;
+            if (delta < 0) { for (int i = 1; i < n; i++) if (sel[i] && !sel[i - 1]) return true; }
+            else { for (int i = n - 2; i >= 0; i--) if (sel[i] && !sel[i + 1]) return true; }
+            return false;
+        }
+
+        /// <summary>把选中行整体上移/下移一位（同为选中的相邻行视为一个块）；无可移动返回 null。</summary>
+        private static List<T> ShiftSelected<T>(List<T> list, bool[] sel, int delta) where T : class
+        {
+            if (!CanShift(sel, delta)) return null;
+            int n = list.Count;
+            var moved = new List<T>();
+            if (delta < 0)
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    if (sel[i] && i > 0 && !sel[i - 1])
+                    {
+                        T tmp = list[i]; list[i] = list[i - 1]; list[i - 1] = tmp;
+                        moved.Add(list[i - 1]);
+                    }
+                }
+            }
+            else
+            {
+                for (int i = n - 1; i >= 0; i--)
+                {
+                    if (sel[i] && i < n - 1 && !sel[i + 1])
+                    {
+                        T tmp = list[i]; list[i] = list[i + 1]; list[i + 1] = tmp;
+                        moved.Add(list[i + 1]);   // 交换后 list[i+1] 才是「向下移动的选中项」，选中应跟随它
+                    }
+                }
+            }
+            return moved;
+        }
+
+        private static void ReselectRows<T>(DataGridView g, List<T> list, List<T> items) where T : class
+        {
+            g.ClearSelection();
+            for (int i = 0; i < items.Count; i++)
+            {
+                int idx = list.IndexOf(items[i]);
+                if (idx >= 0 && idx < g.Rows.Count) g.Rows[idx].Selected = true;
+            }
+        }
+
+        /// <summary>全选：勾选轨道列表的全部行（输出列全部置为勾选）。</summary>
+        private void OnSelectAllTracks()
+        {
+            if (_running || _tracks.Count == 0) return;
+            for (int i = 0; i < _tracks.Count; i++)
+            {
+                _tracks[i].Selected = true;
+                if (i < _dgvTracks.Rows.Count) _dgvTracks.Rows[i].Cells[0].Value = true;
+            }
+            AppendLog(Color.FromArgb(0x1F, 0x6F, 0x3F),
+                "已勾选全部 " + _tracks.Count.ToString(CultureInfo.InvariantCulture) + " 条轨道");
+            UpdateTarget(false);
             UpdateButtons();
+        }
+
+        /// <summary>切换到多视频合并时默认勾选全部轨道（合并输出按文件顺序，与轨道勾选无关）。</summary>
+        private void AutoSelectAllTracks()
+        {
+            if (_tracks.Count == 0) return;
+            bool changed = false;
+            for (int i = 0; i < _tracks.Count; i++)
+                if (!_tracks[i].Selected) { changed = true; break; }
+            if (!changed) return;
+            for (int i = 0; i < _tracks.Count; i++)
+            {
+                _tracks[i].Selected = true;
+                if (i < _dgvTracks.Rows.Count) _dgvTracks.Rows[i].Cells[0].Value = true;
+            }
+            AppendLog(Color.FromArgb(0xB0, 0x50, 0x00),
+                "已默认勾选全部 " + _tracks.Count.ToString(CultureInfo.InvariantCulture) + " 条轨道（多视频合并）");
         }
 
         private void OnMoveFile(int delta)
         {
-            if (_running || IsMuxMode || _dgvFiles.SelectedRows.Count != 1) return;
-            int i = _dgvFiles.SelectedRows[0].Index;
-            int j = i + delta;
-            if (j < 0 || j >= _files.Count) return;
-            MuxFileInfo tmp = _files[i]; _files[i] = _files[j]; _files[j] = tmp;
+            if (_running || delta == 0 || _files.Count == 0) return;
+            bool[] sel = SelectionMap(_dgvFiles, _files.Count);
+            List<MuxFileInfo> moved = ShiftSelected(_files, sel, delta);
+            if (moved == null) return;
+            // 记录移动前的轨道勾选状态：文件移动只改变顺序，不重置各轨道的勾选
+            var checkedKeys = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < _tracks.Count; i++)
+                if (_tracks[i].Selected)
+                    checkedKeys.Add(_tracks[i].FilePath + "|" + _tracks[i].StreamIndex.ToString(CultureInfo.InvariantCulture));
+            // 文件顺序变化 → 轨道列表按文件顺序整体重建（左侧移动会带动右侧轨道整体移动）
             RebuildTracks();
+            for (int i = 0; i < _tracks.Count; i++)
+                _tracks[i].Selected = checkedKeys.Contains(_tracks[i].FilePath + "|" + _tracks[i].StreamIndex.ToString(CultureInfo.InvariantCulture));
             RefreshGrids();
-            _dgvFiles.Rows[j].Selected = true;
+            ReselectRows(_dgvFiles, _files, moved);
             UpdateTarget(!_targetManual);
             UpdateButtons();
         }
 
         private void OnMoveTrack(int delta)
         {
-            if (_running || !IsMuxMode || _dgvTracks.SelectedRows.Count != 1) return;
-            int i = _dgvTracks.SelectedRows[0].Index;
-            int j = i + delta;
-            if (j < 0 || j >= _tracks.Count) return;
-            MuxTrack tmp = _tracks[i]; _tracks[i] = _tracks[j]; _tracks[j] = tmp;
+            if (_running || delta == 0 || _tracks.Count == 0) return;
+            bool[] sel = SelectionMap(_dgvTracks, _tracks.Count);
+            List<MuxTrack> moved = ShiftSelected(_tracks, sel, delta);
+            if (moved == null) return;
+            // 仅调整轨道顺序（影响 ffmpeg -map 参数中各轨道顺序），不改变文件列表顺序
             RefreshGrids();
-            _dgvTracks.Rows[j].Selected = true;
-            UpdateTarget(!_targetManual);
+            ReselectRows(_dgvTracks, _tracks, moved);
+            UpdateTarget(false);
             UpdateButtons();
         }
 
@@ -850,6 +1058,7 @@ namespace FixVideoTimeLine
 
         private void OnStart()
         {
+            _lastOkTarget = null;   // 新一轮混流：先收回「打开输出文件夹」，全部成功后再开放
             if (_running || _files.Count == 0) return;
             string ff = FfmpegManager.Find();
             if (string.IsNullOrEmpty(ff))
@@ -994,6 +1203,7 @@ namespace FixVideoTimeLine
                 if (!string.IsNullOrEmpty(outDir)) Directory.CreateDirectory(outDir);
                 string joined = JoinArgs(args);
                 Log.Open();
+                Log.Info("===== " + AppConfig.MuxFeatureName + " v" + AppConfig.AppVer + " 开始 =====");
                 Log.Info("命令：" + ffmpeg + " " + joined);
                 var psi = new ProcessStartInfo();
                 psi.FileName = ffmpeg;
@@ -1085,23 +1295,24 @@ namespace FixVideoTimeLine
                 if (stopped)
                 {
                     _progress.Value = 0;
-                    _progressSkin.SetText("已停止", null);
+                    _progress.SetText("已停止", null);
                     _lblProgress.Text = "已停止";
                     AppendLog(Color.FromArgb(0x99, 0x35, 0x56), "已停止，半成品已清理。");
                 }
                 else if (exit == 0)
                 {
                     _progress.Value = 100;
-                    _progressSkin.SetText("总进度：100%", null);
+                    _progress.SetText("总进度：100%", null);
                     _lblProgress.Text = "完成 100%";
+                    _lastOkTarget = target;   // 混流完成 → 「打开输出文件夹」可用
                     AppendLog(Color.FromArgb(0x0F, 0x6E, 0x56), "完成，输出：" + target);
                 }
                 else
                 {
                     _progress.Value = 0;
-                    _progressSkin.SetText("失败", null);
+                    _progress.SetText("失败", null);
                     _lblProgress.Text = "失败";
-                    AppendLog(Color.FromArgb(0xC0, 0x30, 0x30), "失败（退出码 " + exit + "），详见 log 目录。");
+                    AppendLog(Color.FromArgb(0xC0, 0x30, 0x30), "失败（退出码 " + exit + "），详见 log 文件夹。");
                 }
                 UpdateButtons();
             });
@@ -1128,6 +1339,8 @@ namespace FixVideoTimeLine
 
         private void RunConcatReencode(string ffmpeg, EncodeSettings profile, string target, string tempDir, bool keepCache)
         {
+            Log.Open();
+            Log.Info("===== " + AppConfig.MuxFeatureName + " v" + AppConfig.AppVer + " · 多视频合并（重编码） 开始 =====");
             int exit = -1;
             string errTail = "";
             string cacheDir = "";
@@ -1174,7 +1387,7 @@ namespace FixVideoTimeLine
                         Log.Info("上次合并失败于第 " + (st.FailedIndex + 1) + " 段：" + (st.LastError ?? ""));
                     }
 
-                    GpuCapability cap = GpuCapabilityProbe.Get(ffmpeg);
+                    GpuCapability cap = GpuCapabilityProbe.GetCached(ffmpeg);
                     int count = _files.Count;
                     double totalDur = 0;
                     for (int i = 0; i < count; i++) totalDur += Math.Max(0.1, _files[i].DurationSeconds);
@@ -1333,7 +1546,7 @@ namespace FixVideoTimeLine
                 if (stopped)
                 {
                     _progress.Value = 0;
-                    if (_progressSkin != null) _progressSkin.SetText("已停止", null);
+                    _progress.SetText("已停止", null);
                     _lblProgress.Text = "已停止";
                     AppendLog(Color.FromArgb(0x99, 0x35, 0x56), "已停止，半成品已清理。");
                     if (keptAny) AppendLog(Color.FromArgb(0xB0, 0x50, 0x00), "已保留 " + keptTotal + "/" + totalForUi + " 段已完成分段，重新开始时可复用。");
@@ -1341,17 +1554,18 @@ namespace FixVideoTimeLine
                 else if (exit == 0)
                 {
                     _progress.Value = 100;
-                    if (_progressSkin != null) _progressSkin.SetText("总进度：100%", null);
+                    _progress.SetText("总进度：100%", null);
                     _lblProgress.Text = "完成 100%";
+                    _lastOkTarget = target;   // 混流完成 → 「打开输出文件夹」可用
                     AppendLog(Color.FromArgb(0x0F, 0x6E, 0x56), "完成，输出：" + target);
                 }
                 else
                 {
                     _progress.Value = 0;
-                    if (_progressSkin != null) _progressSkin.SetText("失败", null);
+                    _progress.SetText("失败", null);
                     _lblProgress.Text = "失败";
                     AppendLog(Color.FromArgb(0xC0, 0x30, 0x30),
-                        "失败" + (failMsg.Length > 0 ? "：" + failMsg : "（退出码 " + exit + "）") + "，详见 log 目录。");
+                        "失败" + (failMsg.Length > 0 ? "：" + failMsg : "（退出码 " + exit + "）") + "，详见 log 文件夹。");
                     if (keptAny)
                     {
                         AppendLog(Color.FromArgb(0xB0, 0x50, 0x00),
@@ -1457,8 +1671,7 @@ namespace FixVideoTimeLine
             if (disposing)
             {
                 _stopRequested = true;
-                if (_progressSkin != null) { _progressSkin.Dispose(); _progressSkin = null; }
-                if (_boldFont != null) { _boldFont.Dispose(); _boldFont = null; }
+                                if (_boldFont != null) { _boldFont.Dispose(); _boldFont = null; }
                 if (_monoFont != null) { _monoFont.Dispose(); _monoFont = null; }
             }
             base.Dispose(disposing);

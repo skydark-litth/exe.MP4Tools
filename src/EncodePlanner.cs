@@ -35,16 +35,28 @@ namespace FixVideoTimeLine
     /// <summary>视频旋转方向；None 为不旋转，180° 左右等价。</summary>
     internal enum RotationKind { None = 0, Right90 = 1, Right180 = 2, Left90 = 3, Left180 = 4 }
 
-    /// <summary>本机硬件能力探测结果（按 FFmpeg 可执行文件缓存到磁盘）。</summary>
+    /// <summary>单个「视频编码格式 × 硬件编码器」的真实探测结果。</summary>
+    internal class HwProbeItem
+    {
+        public string Codec = "";
+        public string Hardware = "";
+        public bool Available;
+        public string Reason = "";
+    }
+
+    /// <summary>本机硬件能力探测结果（启动页每天探测一次，写入程序目录 hardware_capability.xml）。</summary>
     internal class GpuCapability
     {
         public string Key = "";
         public string FfmpegVersion = "";
+        public string ProbeDate = "";                           // 探测日期 yyyy-MM-dd（每天更新依据）
+        public string ProbeTime = "";                           // 探测时间 yyyy-MM-dd HH:mm:ss
         public List<string> Decoders = new List<string>();      // 可用的 -hwaccel 名称
         public List<string> GpuScalers = new List<string>();    // 可用的 GPU 缩放滤镜
         public List<string> Encoders = new List<string>();      // 可用编码器名
         public List<string> TenBitEncoders = new List<string>();// 支持 10bit 输出的编码器
         public List<string> HwPresetList = new List<string>();  // 硬件编码器列表（描述用）
+        public List<HwProbeItem> Hardware = new List<HwProbeItem>(); // 硬件编码器完整探测矩阵（可用性 + 失败原因）
         public string DescribeText = "";
 
         public bool HasDecoder(string s)
@@ -152,6 +164,8 @@ namespace FixVideoTimeLine
         public ScaleModeKind ScaleMode = ScaleModeKind.Auto;
         public BitDepthKind BitDepthMode = BitDepthKind.Auto;
         public RotationKind RotationMode = RotationKind.None;
+        public bool FlipHorizontal = false;
+        public bool FlipVertical = false;
 
         public EncodeSettings Clone()
         {
@@ -183,6 +197,8 @@ namespace FixVideoTimeLine
             s.ScaleMode = ScaleMode;
             s.BitDepthMode = BitDepthMode;
             s.RotationMode = RotationMode;
+            s.FlipHorizontal = FlipHorizontal;
+            s.FlipVertical = FlipVertical;
         }
 
         public void Sanitize()
@@ -399,6 +415,8 @@ namespace FixVideoTimeLine
             XmlStore.Elem(e, "ScaleMode", s.ScaleMode.ToString());
             XmlStore.Elem(e, "BitDepthMode", s.BitDepthMode.ToString());
             XmlStore.Elem(e, "RotationMode", s.RotationMode.ToString());
+            XmlStore.Elem(e, "FlipHorizontal", s.FlipHorizontal ? "true" : "false");
+            XmlStore.Elem(e, "FlipVertical", s.FlipVertical ? "true" : "false");
             SubtitleStyle st = s.SubtitleStyle != null ? s.SubtitleStyle : new SubtitleStyle();
             XmlElement se = XmlStore.Elem(e, "SubtitleStyle", null);
             XmlStore.Elem(se, "FontName", st.FontName);
@@ -438,6 +456,8 @@ namespace FixVideoTimeLine
             s.ScaleMode = XmlStore.EnumVal<ScaleModeKind>(e, "ScaleMode", s.ScaleMode);
             s.BitDepthMode = XmlStore.EnumVal<BitDepthKind>(e, "BitDepthMode", s.BitDepthMode);
             s.RotationMode = XmlStore.EnumVal<RotationKind>(e, "RotationMode", s.RotationMode);
+            s.FlipHorizontal = XmlStore.Bool(e, "FlipHorizontal", s.FlipHorizontal);
+            s.FlipVertical = XmlStore.Bool(e, "FlipVertical", s.FlipVertical);
             XmlElement se = XmlStore.Child(e, "SubtitleStyle");
             if (se != null)
             {
@@ -776,6 +796,10 @@ namespace FixVideoTimeLine
         public bool Keep = true;
         public double OffsetSeconds = 0;
         public string Note = "";
+        public bool DefaultFlag;       // 默认轨（disposition default）
+        public bool ForcedFlag;        // 强制轨（disposition forced）
+        public string TrackName = "";  // 轨道名称（title 元数据）
+        public string Language = "";   // 语言（language 元数据）
 
         public SubtitleTrackPlan Clone()
         {
@@ -788,6 +812,10 @@ namespace FixVideoTimeLine
             t.Keep = Keep;
             t.OffsetSeconds = OffsetSeconds;
             t.Note = Note;
+            t.DefaultFlag = DefaultFlag;
+            t.ForcedFlag = ForcedFlag;
+            t.TrackName = TrackName;
+            t.Language = Language;
             return t;
         }
     }
@@ -825,6 +853,7 @@ namespace FixVideoTimeLine
         public int CropH = 0;
         public bool HasCrop { get { return CropEnabled && CropW > 0 && CropH > 0; } }
         public bool HasRotation { get { return Settings != null && Settings.RotationMode != RotationKind.None; } }
+        public bool HasFlip { get { return Settings != null && (Settings.FlipHorizontal || Settings.FlipVertical); } }
 
         // 视频封面（v2.6，任务级设置，不写入配置组；随队列 XML 保存、随批量模板套用）
         public CoverSpec Cover = new CoverSpec();
@@ -1198,6 +1227,15 @@ namespace FixVideoTimeLine
             return r == RotationKind.Right90 || r == RotationKind.Left90;
         }
 
+        /// <summary>视频翻转（镜像）标签：水平 / 垂直 / 水平+垂直 / 无。</summary>
+        public static string FlipLabel(bool horizontal, bool vertical)
+        {
+            if (horizontal && vertical) return "水平+垂直";
+            if (horizontal) return "水平";
+            if (vertical) return "垂直";
+            return "无";
+        }
+
         public static string HardwareLabel(HardwareKind h)
         {
             if (h == HardwareKind.Nvenc) return "NVENC";
@@ -1449,10 +1487,11 @@ namespace FixVideoTimeLine
                 }
             }
             else { t.CropX = 0; t.CropY = 0; t.CropW = 0; t.CropH = 0; }
-            // 裁切/旋转必须重编码：仅当当前编码是 copy 时自动改为 H.265（Q4 选 A）；警告在 warns 建立后追加
+            // 裁切/旋转/翻转必须重编码：仅当当前编码是 copy 时自动改为 H.265（Q4 选 A）；警告在 warns 建立后追加
             bool cropForcedH265 = t.HasCrop && t.Settings.VideoCodec == VideoCodecKind.Copy;
             bool rotationForcedH265 = t.HasRotation && t.Settings.VideoCodec == VideoCodecKind.Copy;
-            if (cropForcedH265 || rotationForcedH265) t.Settings.VideoCodec = VideoCodecKind.H265;
+            bool flipForcedH265 = t.HasFlip && t.Settings.VideoCodec == VideoCodecKind.Copy;
+            if (cropForcedH265 || rotationForcedH265 || flipForcedH265) t.Settings.VideoCodec = VideoCodecKind.H265;
             // 封面参数归一（任务级设置）；源尺寸未知（无媒体信息）时无法按成片分辨率转换，视为不使用封面
             if (t.Cover == null) t.Cover = new CoverSpec();
             t.Cover.Sanitize();
@@ -1492,6 +1531,7 @@ namespace FixVideoTimeLine
             var warns = new List<string>();
             if (cropForcedH265) warns.Add("已启用画面裁切，视频编码由复制改为 H.265 重编码");
             if (rotationForcedH265) warns.Add("已启用视频旋转，视频编码由复制改为 H.265 重编码");
+            if (flipForcedH265) warns.Add("已启用视频翻转，视频编码由复制改为 H.265 重编码");
             if (coverDropped) warns.Add("缺少源视频分辨率信息，无法转换封面，已忽略封面");
             if (t.Settings.VideoCodec == VideoCodecKind.Copy && t.Settings.DefaultSubtitleMode == SubtitleMode.Burn)
             {
@@ -1628,7 +1668,7 @@ namespace FixVideoTimeLine
                         useOverwrite = false;
                         target = Path.Combine(srcDir, srcStem + contExt);
                         warns.Add("覆盖原文件不可用：容器 " + ContainerLabel(t.Settings.Container)
-                            + " 与源扩展名 " + srcExt + " 不一致，已改为同目录输出新文件，源文件保留");
+                            + " 与源扩展名 " + srcExt + " 不一致，已改为同文件夹输出新文件，源文件保留");
                     }
                     else
                     {
@@ -1641,7 +1681,7 @@ namespace FixVideoTimeLine
                     if (string.Equals(target, t.SourcePath, StringComparison.OrdinalIgnoreCase))
                     {
                         target = Path.Combine(srcDir, srcStem + "_enc" + contExt);
-                        warns.Add("目标路径与源文件相同，已改为同目录加 _enc 后缀");
+                        warns.Add("目标路径与源文件相同，已改为同文件夹加 _enc 后缀");
                     }
                 }
             }
@@ -1781,6 +1821,7 @@ namespace FixVideoTimeLine
                     + t.CropY.ToString(CultureInfo.InvariantCulture) + ") ";
             }
             if (t.HasRotation) prefix += "旋转 " + RotationLabel(t.Settings.RotationMode) + " ";
+            if (t.HasFlip) prefix += "翻转 " + FlipLabel(t.Settings.FlipHorizontal, t.Settings.FlipVertical) + " ";
             if (t.HasCover) prefix += "封面 " + CoverPlanner.ModeLabel(t.Cover.Mode) + " ";
             if (t.Settings.VideoCodec == VideoCodecKind.Copy) return prefix + "视频流复制（不重编码）";
             return prefix + VideoSummaryCore(t);
@@ -1904,6 +1945,7 @@ namespace FixVideoTimeLine
             if (task == null || task.Settings == null) return false;
             if (task.HasCrop) return true;   // crop 为 CPU 滤镜：硬件帧需 hwdownload
             if (task.HasRotation) return true;   // transpose/hflip/vflip 为 CPU 滤镜：硬件帧需 hwdownload
+            if (task.HasFlip) return true;   // hflip/vflip 为 CPU 滤镜：硬件帧需 hwdownload
             if (task.Settings.DefaultSubtitleMode != SubtitleMode.Burn) return false;
             if (task.BurnSourceKind == SubKind.External) return !string.IsNullOrEmpty(task.BurnExternalPath);
             if (task.BurnEmbeddedIndex < 0) return false;
@@ -2334,12 +2376,14 @@ namespace FixVideoTimeLine
             EncodeSettings st = task.Settings;
             EncodeContainer container = st.Container;
             GpuPathPlan plan = PlanGpuPath(task, task.Capability, forceSoftware, tier);
-            // 防御：裁切/旋转绝不能与视频流复制并存（NormalizeTask 已兜底，此处避免直接调用绕过）
-            bool copyVideo = st.VideoCodec == VideoCodecKind.Copy && !task.HasCrop && !task.HasRotation;
+            // 防御：裁切/旋转/翻转绝不能与视频流复制并存（NormalizeTask 已兜底，此处避免直接调用绕过）
+            bool copyVideo = st.VideoCodec == VideoCodecKind.Copy && !task.HasCrop && !task.HasRotation && !task.HasFlip;
             if (task.HasCrop && st.VideoCodec == VideoCodecKind.Copy)
                 cmd.Warnings.Add("已启用画面裁切，不能视频流复制；本次按 H.265 重编码执行");
             if (task.HasRotation && st.VideoCodec == VideoCodecKind.Copy)
                 cmd.Warnings.Add("已启用视频旋转，不能视频流复制；本次按 H.265 重编码执行");
+            if (task.HasFlip && st.VideoCodec == VideoCodecKind.Copy)
+                cmd.Warnings.Add("已启用视频翻转，不能视频流复制；本次按 H.265 重编码执行");
             bool hardware = !copyVideo && plan.Encoder != "libx265" && plan.Encoder != "libx264";
             cmd.GpuPathSummary = plan.Describe;
             cmd.ResolvedBitDepth = plan.BitDepth;
@@ -2409,6 +2453,9 @@ namespace FixVideoTimeLine
             // 视频旋转：裁切之后、fps / 缩放 / 字幕之前（按旋转后画面缩放与烧录）
             string rotationFilter = RotationFilter(st.RotationMode);
             if (rotationFilter != null) vf.Add(rotationFilter);
+            // 视频翻转（镜像）：旋转之后、fps / 缩放 / 字幕之前
+            if (st.FlipHorizontal) vf.Add("hflip");
+            if (st.FlipVertical) vf.Add("vflip");
             // 先丢帧再缩放：120fps → 30fps 可省掉 3/4 的缩放/滤镜工作量
             if (plan.FpsPrefixed && st.Fps > 0)
                 vf.Add("fps=" + st.Fps.ToString("0.###", CultureInfo.InvariantCulture));
@@ -2609,6 +2656,40 @@ namespace FixVideoTimeLine
             {
                 args.Add("-map"); args.Add(softMapRefs[j]);
             }
+            // 软字幕逐轨元数据：轨道名称/语言（-metadata:s:s:N）；默认轨/强制轨用 -disposition:s:N，
+            // 任一轨显式设置时对所有软字幕轨显式声明（未设置的写 0 清除，避免源 default 标记残留造成多默认轨）
+            if (container == EncodeContainer.Mkv && softMapRefs.Count > 0 && task.SoftSubtitles != null)
+            {
+                int softOut = 0;
+                bool anyFlag = false;
+                for (int i = 0; i < task.SoftSubtitles.Count; i++)
+                {
+                    SubtitleTrackPlan sp = task.SoftSubtitles[i];
+                    if (!sp.Keep) continue;
+                    if (sp.IsExternal && string.IsNullOrEmpty(sp.ExternalPath)) continue;
+                    if (sp.DefaultFlag || sp.ForcedFlag) anyFlag = true;
+                    string sel = "-metadata:s:s:" + softOut.ToString(CultureInfo.InvariantCulture);
+                    if (!string.IsNullOrEmpty(sp.TrackName)) { args.Add(sel); args.Add("title=" + sp.TrackName); }
+                    if (!string.IsNullOrEmpty(sp.Language)) { args.Add(sel); args.Add("language=" + sp.Language); }
+                    softOut++;
+                }
+                if (anyFlag)
+                {
+                    softOut = 0;
+                    for (int i = 0; i < task.SoftSubtitles.Count; i++)
+                    {
+                        SubtitleTrackPlan sp = task.SoftSubtitles[i];
+                        if (!sp.Keep) continue;
+                        if (sp.IsExternal && string.IsNullOrEmpty(sp.ExternalPath)) continue;
+                        string d = "";
+                        if (sp.DefaultFlag) d += "default";
+                        if (sp.ForcedFlag) d += (d.Length > 0 ? "+forced" : "forced");
+                        args.Add("-disposition:s:" + softOut.ToString(CultureInfo.InvariantCulture));
+                        args.Add(d.Length > 0 ? d : "0");
+                        softOut++;
+                    }
+                }
+            }
             // MP4 封面：作为第二条视频流映射并标记 attached_pic（写入 covr 原子）；MKV 封面在末尾用 -attach 作为附件
             if (coverMp4)
             {
@@ -2617,7 +2698,7 @@ namespace FixVideoTimeLine
 
             // ---- 视频编码参数 ----
             string enc = plan.Encoder;
-            if ((task.HasCrop || task.HasRotation) && enc == "copy") enc = VideoEncoderName(VideoCodecKind.H265, hardware, st.Hardware);
+            if ((task.HasCrop || task.HasRotation || task.HasFlip) && enc == "copy") enc = VideoEncoderName(VideoCodecKind.H265, hardware, st.Hardware);
             args.Add("-c:v"); args.Add(enc);
             if (plan.SetPixFmt) { args.Add("-pix_fmt"); args.Add(plan.PixFmt); }
             bool needHvc1 = container == EncodeContainer.Mp4
@@ -2809,6 +2890,8 @@ namespace FixVideoTimeLine
             ds.DefaultSubtitleMode = ts.DefaultSubtitleMode;
             ds.SubtitleStyle = ts.SubtitleStyle != null ? ts.SubtitleStyle.Clone() : new SubtitleStyle();
             ds.RotationMode = ts.RotationMode;
+            ds.FlipHorizontal = ts.FlipHorizontal;
+            ds.FlipVertical = ts.FlipVertical;
             // 封面：随批量模板套用（图片模式同批共用同一张图；取帧模式各文件在相同时刻各取各的帧）
             target.Cover = template.Cover != null ? template.Cover.Clone() : new CoverSpec();
             // 音轨：按轨位套用
@@ -3210,6 +3293,10 @@ namespace FixVideoTimeLine
                 XmlStore.Elem(se, "Keep", sp.Keep ? "true" : "false");
                 XmlStore.Elem(se, "OffsetSeconds", XmlStore.Num(sp.OffsetSeconds));
                 XmlStore.Elem(se, "Note", sp.Note);
+                XmlStore.Elem(se, "DefaultFlag", sp.DefaultFlag ? "true" : "false");
+                XmlStore.Elem(se, "ForcedFlag", sp.ForcedFlag ? "true" : "false");
+                XmlStore.Elem(se, "TrackName", sp.TrackName);
+                XmlStore.Elem(se, "Language", sp.Language);
             }
         }
 
@@ -3229,6 +3316,10 @@ namespace FixVideoTimeLine
                 sp.Keep = XmlStore.Bool(sl[i], "Keep", sp.Keep);
                 sp.OffsetSeconds = XmlStore.Dbl(sl[i], "OffsetSeconds", sp.OffsetSeconds);
                 sp.Note = XmlStore.Str(sl[i], "Note", sp.Note);
+                sp.DefaultFlag = XmlStore.Bool(sl[i], "DefaultFlag", sp.DefaultFlag);
+                sp.ForcedFlag = XmlStore.Bool(sl[i], "ForcedFlag", sp.ForcedFlag);
+                sp.TrackName = XmlStore.Str(sl[i], "TrackName", sp.TrackName);
+                sp.Language = XmlStore.Str(sl[i], "Language", sp.Language);
                 list.Add(sp);
             }
             return list;

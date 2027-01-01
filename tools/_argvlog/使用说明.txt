@@ -1,0 +1,32 @@
+ffmpeg argv 记录 wrapper —— 使用说明
+=====================================
+
+用途：临时替换格式工厂调用的 ffmpeg.exe，把每次调用的完整参数写入日志，
+     再原样转发给真正的 ffmpeg 执行（stdout/stderr/退出码全部透传）。
+     只用于采集一次调用参数，采集完恢复原状。
+
+一、准备（在装格式工厂的机器上）
+1. 完全退出格式工厂。
+2. 找到格式工厂实际调用的那个 ffmpeg.exe 所在目录
+   （就是你此前替换成 gyan 版、观察到走 Intel 集显的那个位置）。
+3. 把该目录里现有的 ffmpeg.exe 改名为：ffmpeg.real.exe
+4. 把本目录的 ffmpeg.exe 和 ffmpeg.exe.config 复制到该目录，
+   使 ffmpeg.exe / ffmpeg.real.exe 两者同目录。
+
+二、采集
+5. 启动格式工厂，用会触发 HEVC 编码的同一个任务跑一次。
+6. 跑完后，在同目录找 ffmpeg_wrapper.log 并取回。
+   若目录（如 Program Files）不可写，日志会在 %TEMP%\ffmpeg_wrapper.log。
+   （日志记录：时间、pid、cwd、raw 原始命令行、args 参数串、argv 逐项、exit 退出码）
+
+建议对照采集两次（两次之间改名保存日志以便区分）：
+  A. ffmpeg.real.exe = 当前能复现问题的 gyan 版 → 得到导致走 Intel 集显的命令；
+  B. ffmpeg.real.exe = 格式工厂原版 ffmpeg      → 得到正常走 NVIDIA 时的命令。
+  两次日志都发回，用于逐项对比。
+
+三、恢复
+7. 删除该目录下的 ffmpeg.exe（wrapper）和 ffmpeg_wrapper.log。
+8. 把 ffmpeg.real.exe 改回 ffmpeg.exe。
+
+说明：wrapper 是 .NET Framework 4.8 控制台程序（Win10/11 自带），x64。
+      除 ffmpeg.exe 同目录的 ffmpeg.real.exe 外不依赖其他文件。

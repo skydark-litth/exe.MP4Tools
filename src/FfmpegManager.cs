@@ -515,9 +515,9 @@ namespace FixVideoTimeLine
             Directory.CreateDirectory(stagingDir);
             CopyDir(srcDir, stagingDir);
             string stagedExe = Path.Combine(stagingDir, "ffmpeg.exe");
-            if (!File.Exists(stagedExe)) throw new Exception("暂存目录缺少 ffmpeg.exe");
+            if (!File.Exists(stagedExe)) throw new Exception("暂存文件夹缺少 ffmpeg.exe");
             if (!File.Exists(Path.Combine(stagingDir, "ffprobe.exe")))
-                throw new Exception("暂存目录缺少 ffprobe.exe");
+                throw new Exception("暂存文件夹缺少 ffprobe.exe");
 
             if (Directory.Exists(backupDir)) Directory.Delete(backupDir, true);
             bool hadOld = Directory.Exists(AppConfig.FfmpegDir);

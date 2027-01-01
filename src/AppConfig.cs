@@ -8,7 +8,7 @@ namespace FixVideoTimeLine
     /// <summary>输出方式。</summary>
     internal enum OutputMode
     {
-        /// <summary>输出到源目录下的 genpts 子目录，源文件不动（默认、推荐）。</summary>
+        /// <summary>输出到源目录下的 FFoutput 子目录，源文件不动（默认、推荐）。</summary>
         SubDirectory,
 
         /// <summary>输出到源文件所在的同一目录，主文件名追加 _genpts 后缀，源文件不动。</summary>
@@ -22,7 +22,7 @@ namespace FixVideoTimeLine
     internal static class AppConfig
     {
         public const string AppName = "视频处理小工具";
-        public const string AppVer = "2.6.3";
+        public const string AppVer = "3.23";
 
         /// <summary>二级功能窗口的标题名（视频时间轴修复）。</summary>
         public const string FixFeatureName = "视频时间轴修复";

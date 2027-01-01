@@ -16,6 +16,8 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="*.cs" />
+    <!-- FormNewUI 类库源码链接（保持单 exe 绿色版；类库本身在 ..\..\FormNewUI 可独立编译 / 双目标） -->
+    <Compile Include="..\..\FormNewUI\src\FormNewUI\**\*.cs" Exclude="..\..\FormNewUI\src\FormNewUI\bin\**;..\..\FormNewUI\src\FormNewUI\obj\**" Link="UI\%(RecursiveDir)%(Filename)%(Extension)" />
     <EmbeddedResource Include="app.ico" LogicalName="FixVideoTimeLine.app.ico" />
   </ItemGroup>
   <ItemGroup>

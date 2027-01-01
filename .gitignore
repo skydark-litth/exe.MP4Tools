@@ -1,9 +1,36 @@
-# 依赖与运行时产物，不入库
-tools/
-log/
-temp/
-.workbuddy/
+# 构建产物
+bin/
+obj/
+*.exe
+*.exe.config
+[Bb]uild/
 
-# C# 构建产物（src/ 源码本身入库，只排除 bin/obj）
-[Bb]in/
-[Oo]bj/
+# IDE 缓存
+.vs/
+*.user
+*.suo
+
+# 运行数据与机器信息
+log/
+encode_config.json
+encode_config.xml
+hardware_capability.xml
+ui_config.xml
+
+# 大体积第三方与素材
+ffmpeg-src/
+tools/ffmpeg/
+tools/_test/bin/
+tools/_test/obj/
+tools/_test/_work*/
+
+# 内部资料（仅本地保留）
+.workbuddy/
+记忆.md
+
+# 临时探针
+tools/_probe*/
+
+# 历史测试残留（媒体素材与运行产物）
+tools/_run/
+tools/_argvlog/dist/

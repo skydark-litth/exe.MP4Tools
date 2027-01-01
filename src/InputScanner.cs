@@ -30,7 +30,7 @@ namespace FixVideoTimeLine
         /// <summary>
         /// 把文件/文件夹混合清单展开成视频文件清单（去重、排序）。
         /// 目录遍历为容错的逐目录递归：单个子目录无权限 / IO 异常只跳过该目录，不影响其余结果。
-        /// excludeSubDir：遍历时跳过直接子目录名等于该值的输出目录（genpts / encoded），可为 null。
+        /// excludeSubDir：遍历时跳过直接子目录名等于该值的输出目录（FFoutput），可为 null。
         /// </summary>
         /// <param name="onDir">递归时每进入一个目录回调一次（用于后台显示"正在扫描…"），可为 null。</param>
         /// <param name="shouldStop">返回 true 时提前中止扫描，可为 null。</param>
@@ -149,7 +149,7 @@ namespace FixVideoTimeLine
                     {
                         // 跳过联接点 / 符号链接，避免环导致的无限递归
                         if (IsReparsePoint(subDirs[i])) continue;
-                        // 跳过当前目录下直接存在的输出子目录（<源目录>\genpts / <源目录>\encoded），
+                        // 跳过当前目录下直接存在的输出子目录（<源目录>\FFoutput），
                         // 只按「直接子目录名」判断，不再按任意祖先目录名误排除用户真实素材。
                         if (!string.IsNullOrEmpty(excludeSubDir))
                         {
@@ -233,7 +233,7 @@ namespace FixVideoTimeLine
             return null;
         }
 
-        /// <summary>路径的直接父目录名是否为输出子目录名（genpts）。
+        /// <summary>路径的直接父目录名是否为输出子目录名（FFoutput）。
         /// 只检查直接父目录，不再按任意祖先目录名误判；斜杠/反斜杠分隔均支持。</summary>
         public static bool IsUnderOutputDir(string fullPath)
         {
@@ -273,7 +273,7 @@ namespace FixVideoTimeLine
             }
         }
 
-        /// <summary>输出规则：&lt;源目录&gt;\genpts\&lt;原文件名&gt;</summary>
+        /// <summary>输出规则：&lt;源目录&gt;\FFoutput\&lt;原文件名&gt;</summary>
         public static string OutputPathFor(string inputFile, bool ensureDir)
         {
             string dir = Path.GetDirectoryName(inputFile);

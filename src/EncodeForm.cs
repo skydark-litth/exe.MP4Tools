@@ -8,6 +8,8 @@ using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
+using FormNewUI;
+
 namespace FixVideoTimeLine
 {
     /// <summary>视频重编码功能窗口（v1.3 新增；v1.4 放大窗口与间距、增强媒体信息、修复表格编辑重入）。</summary>
@@ -46,6 +48,9 @@ namespace FixVideoTimeLine
         private string _queuePath;
 
         private bool _uiLoading;
+        private bool _audioColsCustomized;   // 用户已拖动列标题调整过列宽：后续自动布局不再覆盖该表的列宽
+        private bool _softColsCustomized;
+        private bool _queueColsCustomized;
         private bool _editing;
         private int _editIndex = -1;
         private EncodeTask _editTask;
@@ -78,34 +83,37 @@ namespace FixVideoTimeLine
         private volatile bool _appending;   // 运行中追加任务的写入窗口（UI 线程写、worker 线程读）
 
         // ---------------- 控件：主结构 ----------------
-        private TabControl _tabs;
-        private TabPage _tpFile, _tpVideo;
+        private UiTabs _tabs;
+        private Panel _tpFile, _tpVideo;
         private bool _trimFileLocked;
         private readonly List<int> _trimEditIndices = new List<int>();   // 精确交接的截取任务在队列中的下标
         private bool _trimAutoEdit;   // 当前编辑态是否由精确交接自动进入（点开始编码时自动保存）
-        private ListView _lvQueue;
-        private ComboBox _cmbConcurrency;
-        private ComboBox _cmbDecode, _cmbScaleMode, _cmbBitDepth;
+        private UiList _lvQueue;
+        private UiCombo _cmbConcurrency;
+        private UiCombo _cmbDecode, _cmbScaleMode, _cmbBitDepth;
         private Button _btnStart, _btnStop;
         private Button _btnSaveQueue, _btnLoadQueue, _btnClearQueue;
         private Label _lblBanner;
         private Button _btnSaveEdit, _btnCancelEdit;
-        private ProgressBar _pgTotal;
-        private ProgressBarSkin _pgTotalSkin;
+        private UiProgressBar _pgTotal;
         private Label _lblSlots;
         private RichTextBox _txtLog;
+        private Panel _logBox;
+        private Panel _mediaBox;
         private System.Windows.Forms.Timer _slotTimer;
 
         // 文件页
-        private TextBox _txtSource, _txtTarget, _txtMediaInfo;
-        private Button _btnPickFiles, _btnPickFolder, _btnAddQueue, _btnResetTarget;
+        private UiText _txtSource, _txtTarget;
+        private TextBox _txtMediaInfo;
+        private Button _btnPickFiles, _btnPickFolder, _btnAddQueue, _btnBrowseTarget;
         private CheckBox _chkSubDir, _chkOverwrite, _chkSkipExists;
         private static string _lastPickedFolder;   // 仅本次运行内记忆（静态）：下次打开定位到其上级文件夹，不写盘、重启后为 null
         private Label _lblFileNote, _lblPendingInfo;
 
         // 视频页
-        private ComboBox _cmbCodec, _cmbHwMode, _cmbHardware, _cmbResolution, _cmbFps, _cmbBitrate, _cmbPreset, _cmbContainer, _cmbRotation;
-        private TextBox _txtWidth, _txtHeight, _txtFps;
+        private UiCombo _cmbCodec, _cmbHwMode, _cmbHardware, _cmbResolution, _cmbFps, _cmbBitrate, _cmbPreset, _cmbContainer, _cmbRotation;
+        private CheckBox _chkFlipH, _chkFlipV;
+        private UiText _txtWidth, _txtHeight, _txtFps;
         private CheckBox _chkLockAspect;
         private Label _lblHwNote, _lblContainerNote, _lblVideoNote;
         private ToolTip _tipContainerNote;
@@ -115,35 +123,41 @@ namespace FixVideoTimeLine
         private DataGridView _dgvAudio;
         private Button _btnAddExtAudio, _btnRemoveAudio;
         private Label _lblAudioHint;
-        private ComboBox _cmbAudioCodec, _cmbAudioBitrate, _cmbAudioSampleRate;
+        private UiCombo _cmbAudioCodec, _cmbAudioBitrate, _cmbAudioSampleRate;
         private Label _lblAudioUniformNote;
 
         // 字幕页
-        private ComboBox _cmbSubMode, _cmbBurnSource, _cmbBurnEmbedded, _cmbAlign;
+        private UiCombo _cmbSubMode, _cmbBurnSource, _cmbBurnEmbedded, _cmbAlign;
         private GroupBox _grpBurn, _grpSoft;
         private Panel _pnlSrtStyle;
         private Label _lblAssNote;
-        private TextBox _txtBurnFile, _txtFont, _txtBurnDelay;
+        private UiText _txtBurnFile, _txtFont, _txtBurnDelay;
         private Button _btnPickBurnFile, _btnPrimaryColor, _btnOutlineColor;
-        private NumericUpDown _numFontSize, _numOutlineW, _numShadow, _numMarginL, _numMarginR, _numMarginV;
+        private UiNumeric _numFontSize, _numOutlineW, _numShadow, _numMarginL, _numMarginR, _numMarginV;
         private DataGridView _dgvSoft;
         private Button _btnAddSoftSub, _btnRemoveSoftSub;
+        private CheckBox _chkSubDefault, _chkSubForced;
+        private UiText _txtSubName, _txtSubLang;
+        private Button _btnOpenOut;
+        private string _lastDoneDir;
         private Label _lblSubNote;
         private readonly List<int> _burnEmbIndices = new List<int>();
 
         // 封面页（v2.6）
-        private RadioButton _rbCoverNone, _rbCoverImage, _rbCoverFrame;
-        private TextBox _txtCoverImage;
+        private UiCombo _cmbCoverMode;
+        private GroupBox _grpCoverSrc, _grpCoverFrame, _grpCoverPrev;
+        private Label _lblCoverNoneHint, _lblCoverTime;
+        private UiText _txtCoverImage;
         private Button _btnPickCoverImage;
-        private TrimTrackBar _barCoverFrame;
-        private TextBox _txtCoverFrameSec;
+        private UiTrackBar _barCoverFrame;
+        private UiText _txtCoverFrameSec;
         private PictureBox _picCover;
         private Label _lblCoverNote;
         private int _coverFrameSeq;
         private Image _coverImage;
 
         // 配置页
-        private ComboBox _cmbProfile;
+        private UiCombo _cmbProfile;
         private Button _btnProfileSaveAs, _btnProfileSave, _btnProfileRename, _btnProfileDelete;
         private Label _lblConfigInfo;
 
@@ -232,29 +246,23 @@ namespace FixVideoTimeLine
             _boldFont = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
             _monoFont = new Font("Consolas", 9f);
 
-            _tabs = new TabControl();
+            _tabs = new UiTabs();
             _tabs.Location = new Point(8, 8);
-            _tabs.Size = new Size(872, 470);
+            _tabs.Size = new Size(872, 478);
             _tabs.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             Controls.Add(_tabs);
 
-            TabPage tpFile = new TabPage("文件");
-            TabPage tpVideo = new TabPage("视频");
+            Panel tpFile = _tabs.AddPage("文件");
+            Panel tpVideo = _tabs.AddPage("视频");
             _tpFile = tpFile;
             _tpVideo = tpVideo;
-            TabPage tpAudio = new TabPage("音频");
-            TabPage tpSub = new TabPage("字幕");
-            TabPage tpCover = new TabPage("封面");
-            TabPage tpConfig = new TabPage("配置");
-            _tabs.TabPages.Add(tpFile);
-            _tabs.TabPages.Add(tpVideo);
-            _tabs.TabPages.Add(tpAudio);
-            _tabs.TabPages.Add(tpSub);
-            _tabs.TabPages.Add(tpCover);
-            _tabs.TabPages.Add(tpConfig);
-            _tabs.Selecting += delegate(object s, TabControlCancelEventArgs e)
+            Panel tpAudio = _tabs.AddPage("音频");
+            Panel tpSub = _tabs.AddPage("字幕");
+            Panel tpCover = _tabs.AddPage("封面");
+            Panel tpConfig = _tabs.AddPage("配置");
+            _tabs.Selecting += delegate(object s, TabSelectingEventArgs e)
             {
-                if (e.TabPage == _tpFile && _tpFile != null && !_tpFile.Enabled) e.Cancel = true;
+                if (e.Index == 0 && _tpFile != null && !_tpFile.Enabled) e.Cancel = true;
             };
 
             BuildFileTab(tpFile);
@@ -276,7 +284,17 @@ namespace FixVideoTimeLine
             // 整个窗体（任意位置，含子控件）都接受文件/文件夹拖入（须在全部控件建好后挂接）
             EnableWholeWindowDrop();
             LayoutTableHeaders();
-            DpiScaling.Apply(this);
+            // 卡片式分组（v3.0 无标题卡片：不再下移子控件）
+            UiTheme.CompactAllGroups(this, 12);
+            UiTheme.SkinAllGroupsAsCards(this);
+            UiDpi.Apply(this);
+            // Win11 浅色外观：窗体底色 + 圆角卡片分组 + 圆角按钮/复选单选自绘 + DWM 圆角与 Mica
+            UiTheme.Apply(this);
+            UiTheme.MakePrimary(_btnStart);
+            UiTheme.NormalizePanelBacks(this);
+            UiTheme.SkinGrid(_dgvAudio);
+            UiTheme.SkinGrid(_dgvSoft);
+            UiTheme.SkinRecursive(this);
             LayoutActionBar();
             LayoutTableHeaders();
             // 跨不同 DPI 显示器移动/缩放后重算表头高度与列宽
@@ -288,6 +306,10 @@ namespace FixVideoTimeLine
                     BeginInvoke((MethodInvoker)delegate
                     {
                         if (IsDisposed || Disposing) return;
+                        // 跨屏 DPI 变化：清除「已手动调列宽」标记，按新 DPI 重新分配列宽
+                        _audioColsCustomized = false;
+                        _softColsCustomized = false;
+                        _queueColsCustomized = false;
                         LayoutActionBar();
                         LayoutTableHeaders();
                     });
@@ -317,9 +339,9 @@ namespace FixVideoTimeLine
             return l;
         }
 
-        private TextBox MakeText(int x, int y, int w, int h, Control parent)
+        private UiText MakeText(int x, int y, int w, int h, Control parent)
         {
-            var t = new TextBox();
+            var t = new UiText();
             t.Location = new Point(x, y);
             t.Size = new Size(w, h);
             parent.Controls.Add(t);
@@ -345,30 +367,36 @@ namespace FixVideoTimeLine
             for (int i = 0; i < _tpFile.Controls.Count; i++) _tpFile.Controls[i].Enabled = enabled;
         }
 
-        private void BuildFileTab(TabPage p)
+        private void BuildFileTab(Panel p)
         {
-            MakeLabel("源文件：", 16, 18, 76, 26, p);
+            MakeLabel("源文件：", 16, 19, 76, 26, p);
             _txtSource = MakeText(94, 18, 560, 28, p);
             _txtSource.ReadOnly = true;
-            _btnPickFiles = MakeButton("选择文件…", 664, 16, 150, 32, p);
+            _btnPickFiles = MakeButton("选择文件…", 664, 16, 132, 32, p);
             _btnPickFiles.Click += delegate { OnPickFiles(); };
 
             _lblPendingInfo = MakeLabel("尚未选择文件", 94, 72, 540, 24, p);
             _lblPendingInfo.ForeColor = Color.FromArgb(0x66, 0x66, 0x66);
             _lblPendingInfo.AutoEllipsis = true;
-            _btnPickFolder = MakeButton("选择文件夹…", 664, 68, 150, 32, p);
+            _btnPickFolder = MakeButton("选择文件夹…", 664, 68, 132, 32, p);
             _btnPickFolder.Click += delegate { OnPickFolder(); };
 
-            MakeLabel("目标文件：", 16, 128, 76, 26, p);
-            _txtTarget = MakeText(94, 124, 540, 28, p);
+            // 目标组与上方打开区间距拉大；按钮改为「浏览…」（浏览指定输出文件位置与文件名）
+            MakeLabel("目标文件：", 16, 139, 76, 26, p);
+            _txtTarget = MakeText(94, 138, 560, 28, p);
             _txtTarget.Leave += delegate { OnTargetEdited(); };
-            _btnResetTarget = MakeButton("恢复默认路径", 644, 122, 170, 32, p);
-            _btnResetTarget.Click += delegate { OnResetTarget(); };
+            _btnBrowseTarget = MakeButton("浏览…", 664, 136, 132, 32, p);
+            _btnBrowseTarget.Click += delegate { OnBrowseTarget(); };
 
+            // 「选择文件夹时含子文件夹」：文字右对齐到控件右缘=796（选择文件夹…按钮右缘）。
+            // FormNewUI v1.1.2 起 DrawCheck 支持 TextAlign（MiddleRight 时文字右对齐并留 2 逻辑像素内缩），
+            // 不再依赖 MeasureText 实测宽度（实测宽度与真实渲染在不同 DPI/字体环境下有偏差）。
             _chkSubDir = new CheckBox();
-            _chkSubDir.Text = "选择文件夹时含子目录";
-            _chkSubDir.Location = new Point(94, 176);
-            _chkSubDir.Size = new Size(210, 24);
+            _chkSubDir.Text = "选择文件夹时含子文件夹";
+            _chkSubDir.AutoSize = false;   // AutoSize 默认 true 会改写宽度
+            _chkSubDir.Location = new Point(604, 104);
+            _chkSubDir.Size = new Size(192, 24);   // 右缘 796 = 选择文件夹…按钮（664+132）右缘
+            _chkSubDir.TextAlign = ContentAlignment.MiddleRight;
             _chkSubDir.Checked = UiPrefs.EncodeFolderSubdir;
             _chkSubDir.CheckedChanged += delegate
             {
@@ -378,64 +406,71 @@ namespace FixVideoTimeLine
             p.Controls.Add(_chkSubDir);
             _chkOverwrite = new CheckBox();
             _chkOverwrite.Text = "覆盖原文件";
-            _chkOverwrite.Location = new Point(322, 176);
+            _chkOverwrite.Location = new Point(94, 190);
             _chkOverwrite.Size = new Size(140, 24);
             _chkOverwrite.Checked = UiPrefs.EncodeOverwrite;
             _chkOverwrite.CheckedChanged += delegate { OnOverwriteChanged(); };
             p.Controls.Add(_chkOverwrite);
             _chkSkipExists = new CheckBox();
             _chkSkipExists.Text = "目标已存在时跳过";
-            _chkSkipExists.Location = new Point(478, 176);
+            _chkSkipExists.Location = new Point(250, 190);
             _chkSkipExists.Size = new Size(190, 24);
             _chkSkipExists.Checked = UiPrefs.EncodeSkipExists;
             _chkSkipExists.CheckedChanged += delegate { OnSkipExistsChanged(); };
             p.Controls.Add(_chkSkipExists);
 
             _lblFileNote = new Label();
-            _lblFileNote.Location = new Point(16, 212);
+            _lblFileNote.Location = new Point(16, 226);
             _lblFileNote.Size = new Size(836, 24);
             _lblFileNote.ForeColor = Color.FromArgb(0xB0, 0x50, 0x00);
             p.Controls.Add(_lblFileNote);
 
-            MakeLabel("媒体信息：", 16, 246, 160, 24, p);
+            MakeLabel("媒体信息：", 16, 260, 160, 24, p);
+            _mediaBox = new Panel();
+            _mediaBox.Location = new Point(16, 290);
+            _mediaBox.Size = new Size(836, 150);
+            _mediaBox.BackColor = Color.White;
+            p.Controls.Add(_mediaBox);
+            UiTheme.MakeInputBox(_mediaBox);
             _txtMediaInfo = new TextBox();
-            _txtMediaInfo.Location = new Point(16, 276);
-            _txtMediaInfo.Size = new Size(836, 150);
+            _txtMediaInfo.Location = new Point(4, 4);
+            _txtMediaInfo.Size = new Size(828, 142);
             _txtMediaInfo.Multiline = true;
             _txtMediaInfo.ReadOnly = true;
+            _txtMediaInfo.BorderStyle = BorderStyle.None;
             _txtMediaInfo.ScrollBars = ScrollBars.Vertical;
             _txtMediaInfo.BackColor = SystemColors.Window;
-            p.Controls.Add(_txtMediaInfo);
+            _mediaBox.Controls.Add(_txtMediaInfo);
         }
 
-        private void BuildVideoTab(TabPage p)
+        private void BuildVideoTab(Panel p)
         {
-            MakeLabel("编码格式：", 16, 24, 84, 26, p);
-            _cmbCodec = new ComboBox();
+            MakeLabel("编码格式：", 16, 23, 84, 26, p);
+            _cmbCodec = new UiCombo();
             _cmbCodec.DropDownStyle = ComboBoxStyle.DropDownList;
             _cmbCodec.Location = new Point(104, 22);
-            _cmbCodec.Size = new Size(150, 28);
+            _cmbCodec.Size = new Size(UiTheme.ComboWidth, 28);
             _cmbCodec.Items.Add("H.264");
             _cmbCodec.Items.Add("H.265");
             _cmbCodec.Items.Add("复制视频流（copy）");
             _cmbCodec.SelectedIndexChanged += delegate { OnVideoControlChanged(); };
             p.Controls.Add(_cmbCodec);
 
-            MakeLabel("编码方式：", 290, 24, 84, 26, p);
-            _cmbHwMode = new ComboBox();
+            MakeLabel("编码方式：", 292, 23, 84, 26, p);
+            _cmbHwMode = new UiCombo();
             _cmbHwMode.DropDownStyle = ComboBoxStyle.DropDownList;
             _cmbHwMode.Location = new Point(380, 22);
-            _cmbHwMode.Size = new Size(130, 28);
+            _cmbHwMode.Size = new Size(UiTheme.ComboWidth, 28);
             _cmbHwMode.Items.Add("软件");
             _cmbHwMode.Items.Add("硬件");
             _cmbHwMode.SelectedIndexChanged += delegate { OnVideoControlChanged(); };
             p.Controls.Add(_cmbHwMode);
 
-            MakeLabel("硬件编码器：", 544, 24, 96, 26, p);
-            _cmbHardware = new ComboBox();
+            MakeLabel("硬件编码器：", 556, 23, 96, 26, p);
+            _cmbHardware = new UiCombo();
             _cmbHardware.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbHardware.Location = new Point(646, 22);
-            _cmbHardware.Size = new Size(206, 28);
+            _cmbHardware.Location = new Point(656, 22);
+            _cmbHardware.Size = new Size(UiTheme.ComboWidth, 28);
             _cmbHardware.SelectedIndexChanged += delegate { OnVideoControlChanged(); };
             p.Controls.Add(_cmbHardware);
 
@@ -445,30 +480,30 @@ namespace FixVideoTimeLine
             _lblHwNote.ForeColor = Color.FromArgb(0xB0, 0x50, 0x00);
             p.Controls.Add(_lblHwNote);
 
-            MakeLabel("输出容器：", 16, 100, 84, 26, p);
-            _cmbContainer = new ComboBox();
+            MakeLabel("输出容器：", 16, 99, 84, 26, p);
+            _cmbContainer = new UiCombo();
             _cmbContainer.DropDownStyle = ComboBoxStyle.DropDownList;
             _cmbContainer.Location = new Point(104, 98);
-            _cmbContainer.Size = new Size(130, 28);
+            _cmbContainer.Size = new Size(UiTheme.ComboWidth, 28);
             _cmbContainer.Items.Add("MP4");
             _cmbContainer.Items.Add("MKV");
             _cmbContainer.SelectedIndexChanged += delegate { OnContainerChanged(); };
             p.Controls.Add(_cmbContainer);
             _lblContainerNote = new Label();
-            _lblContainerNote.Location = new Point(260, 100);
-            _lblContainerNote.Size = new Size(276, 24);
+            _lblContainerNote.Location = new Point(724, 100);   // 右移让出翻转复选框（翻转组与硬件编码器列 556 左对齐后占 556..716）
+            _lblContainerNote.Size = new Size(146, 24);   // 右缘 870 ≤ 选项卡面板宽 872（v3.17 起 176 宽越界 28 触发横向滚动条）
             _lblContainerNote.AutoEllipsis = true;
             _lblContainerNote.ForeColor = Color.FromArgb(0xB0, 0x50, 0x00);
             p.Controls.Add(_lblContainerNote);
             _tipContainerNote = new ToolTip();
             _tipContainerNote.AutoPopDelay = 20000;
 
-            // 与上方「硬件编码器：」(544,24) / 下拉 (646,22) 左对齐
-            MakeLabel("视频旋转：", 544, 100, 96, 26, p);
-            _cmbRotation = new ComboBox();
+            // 旋转组左移：与上方「编码方式：」左对齐（292），下拉同宽 160，右侧并排两个翻转复选框
+            MakeLabel("旋转：", 292, 99, 44, 26, p);
+            _cmbRotation = new UiCombo();
             _cmbRotation.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbRotation.Location = new Point(646, 98);
-            _cmbRotation.Size = new Size(130, 28);
+            _cmbRotation.Location = new Point(340, 98);
+            _cmbRotation.Size = new Size(UiTheme.ComboWidth, 28);
             _cmbRotation.Items.Add("不旋转");
             _cmbRotation.Items.Add("向右 90°");
             _cmbRotation.Items.Add("向右 180°");
@@ -477,12 +512,25 @@ namespace FixVideoTimeLine
             _cmbRotation.SelectedIndex = 0;
             _cmbRotation.SelectedIndexChanged += delegate { OnRotationChanged(); };
             p.Controls.Add(_cmbRotation);
+            // 翻转组与上方「硬件编码器：」标签列（556）左对齐
+            _chkFlipH = new CheckBox();
+            _chkFlipH.Text = "水平翻转";
+            _chkFlipH.Location = new Point(556, 100);
+            _chkFlipH.Size = new Size(78, 24);
+            _chkFlipH.CheckedChanged += delegate { OnFlipChanged(); };
+            p.Controls.Add(_chkFlipH);
+            _chkFlipV = new CheckBox();
+            _chkFlipV.Text = "垂直翻转";
+            _chkFlipV.Location = new Point(638, 100);
+            _chkFlipV.Size = new Size(78, 24);
+            _chkFlipV.CheckedChanged += delegate { OnFlipChanged(); };
+            p.Controls.Add(_chkFlipV);
 
-            MakeLabel("分辨率：", 16, 148, 84, 26, p);
-            _cmbResolution = new ComboBox();
+            MakeLabel("分辨率：", 16, 147, 84, 26, p);
+            _cmbResolution = new UiCombo();
             _cmbResolution.DropDownStyle = ComboBoxStyle.DropDownList;
             _cmbResolution.Location = new Point(104, 146);
-            _cmbResolution.Size = new Size(180, 28);
+            _cmbResolution.Size = new Size(UiTheme.ComboWidth, 28);
             _cmbResolution.Items.Add("原始分辨率");
             _cmbResolution.Items.Add("1080p");
             _cmbResolution.Items.Add("720p");
@@ -491,24 +539,26 @@ namespace FixVideoTimeLine
             _cmbResolution.SelectedIndexChanged += delegate { OnVideoControlChanged(); };
             p.Controls.Add(_cmbResolution);
 
-            MakeLabel("宽", 304, 148, 24, 26, p);
-            _txtWidth = MakeText(332, 146, 90, 28, p);
+            // 右列与上方 旋转/编码方式 标签列（292）左对齐，行距统一 48
+            MakeLabel("宽", 292, 147, 24, 26, p);
+            _txtWidth = MakeText(320, 146, 80, 28, p);
             _txtWidth.Leave += delegate { OnDimensionEdited(true); };
-            MakeLabel("高", 440, 148, 24, 26, p);
-            _txtHeight = MakeText(468, 146, 90, 28, p);
+            MakeLabel("高", 412, 147, 24, 26, p);
+            _txtHeight = MakeText(440, 146, 80, 28, p);
             _txtHeight.Leave += delegate { OnDimensionEdited(false); };
             _chkLockAspect = new CheckBox();
             _chkLockAspect.Text = "锁定宽高比";
-            _chkLockAspect.Location = new Point(584, 148);
+            _chkLockAspect.AutoSize = false;
+            _chkLockAspect.Location = new Point(536, 148);
             _chkLockAspect.Size = new Size(170, 24);
             _chkLockAspect.Checked = true;
             p.Controls.Add(_chkLockAspect);
 
-            MakeLabel("帧率：", 16, 196, 84, 26, p);
-            _cmbFps = new ComboBox();
+            MakeLabel("帧率：", 16, 195, 84, 26, p);
+            _cmbFps = new UiCombo();
             _cmbFps.DropDownStyle = ComboBoxStyle.DropDownList;
             _cmbFps.Location = new Point(104, 194);
-            _cmbFps.Size = new Size(180, 28);
+            _cmbFps.Size = new Size(UiTheme.ComboWidth, 28);
             _cmbFps.Items.Add("原始帧率");
             _cmbFps.Items.Add("24");
             _cmbFps.Items.Add("25");
@@ -518,15 +568,15 @@ namespace FixVideoTimeLine
             _cmbFps.Items.Add("自定义");
             _cmbFps.SelectedIndexChanged += delegate { OnVideoControlChanged(); };
             p.Controls.Add(_cmbFps);
-            _txtFps = MakeText(298, 194, 100, 28, p);
+            _txtFps = MakeText(292, 194, 80, 28, p);
             _txtFps.Leave += delegate { OnFpsCustomEdited(); };
-            MakeLabel("（自定义填写数值）", 414, 196, 220, 26, p);
+            MakeLabel("（自定义填写数值）", 382, 195, 220, 26, p);
 
-            MakeLabel("目标码率：", 16, 244, 84, 26, p);
-            _cmbBitrate = new ComboBox();
+            MakeLabel("目标码率：", 16, 243, 84, 26, p);
+            _cmbBitrate = new UiCombo();
             _cmbBitrate.DropDownStyle = ComboBoxStyle.DropDown;
             _cmbBitrate.Location = new Point(104, 242);
-            _cmbBitrate.Size = new Size(180, 28);
+            _cmbBitrate.Size = new Size(UiTheme.ComboWidth, 28);
             string[] bl = EncodePlanner.BitratePresetLabels();
             for (int i = 0; i < bl.Length; i++) _cmbBitrate.Items.Add(bl[i]);
             // 下拉选项由 SelectedIndexChanged/SelectionChangeCommitted 提交；
@@ -548,41 +598,41 @@ namespace FixVideoTimeLine
                 BeginInvoke((MethodInvoker)delegate { if (!IsDisposed) OnBitrateEdited(); });
             };
             p.Controls.Add(_cmbBitrate);
-            MakeLabel("可直接输入如 1800、1.5M、2M（1M = 1000 kbps）", 300, 244, 540, 26, p);
+            MakeLabel("可直接输入如 1800、1.5M、2M（1M = 1000 kbps）", 292, 243, 560, 26, p);
 
-            MakeLabel("编码预设：", 16, 292, 84, 26, p);
-            _cmbPreset = new ComboBox();
+            MakeLabel("编码预设：", 16, 291, 84, 26, p);
+            _cmbPreset = new UiCombo();
             _cmbPreset.DropDownStyle = ComboBoxStyle.DropDownList;
             _cmbPreset.Location = new Point(104, 290);
-            _cmbPreset.Size = new Size(220, 28);
+            _cmbPreset.Size = new Size(UiTheme.ComboWidth, 28);
             _cmbPreset.SelectedIndexChanged += delegate { OnVideoControlChanged(); };
             p.Controls.Add(_cmbPreset);
-            MakeLabel("越靠后，压缩所需时间越多，但画质越好", 338, 292, 420, 26, p);
+            MakeLabel("越靠后，压缩所需时间越多，但画质越好", 292, 291, 420, 26, p);
 
             // GPU 链路设置：只列出本机实测可用的解码方式
-            MakeLabel("硬件解码：", 16, 340, 84, 26, p);
-            _cmbDecode = new ComboBox();
+            MakeLabel("硬件解码：", 16, 339, 84, 26, p);
+            _cmbDecode = new UiCombo();
             _cmbDecode.DropDownStyle = ComboBoxStyle.DropDownList;
             _cmbDecode.Location = new Point(104, 338);
-            _cmbDecode.Size = new Size(170, 28);
+            _cmbDecode.Size = new Size(UiTheme.ComboWidth, 28);
             _cmbDecode.SelectedIndexChanged += delegate { OnPipelineControlChanged(); };
             p.Controls.Add(_cmbDecode);
-            MakeLabel("缩放处理：", 296, 340, 84, 26, p);
-            _cmbScaleMode = new ComboBox();
+            MakeLabel("缩放处理：", 292, 339, 84, 26, p);
+            _cmbScaleMode = new UiCombo();
             _cmbScaleMode.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbScaleMode.Location = new Point(376, 338);
-            _cmbScaleMode.Size = new Size(130, 28);
+            _cmbScaleMode.Location = new Point(380, 338);
+            _cmbScaleMode.Size = new Size(UiTheme.ComboWidth, 28);
             _cmbScaleMode.Items.Add("自动（推荐）");
             _cmbScaleMode.Items.Add("CPU 处理");
             _cmbScaleMode.Items.Add("GPU 处理");
             _cmbScaleMode.SelectedIndexChanged += delegate { OnPipelineControlChanged(); };
             p.Controls.Add(_cmbScaleMode);
             // 输出位深与硬件解码/缩放处理同一行，避免页面过高出现滚动条
-            MakeLabel("输出位深：", 530, 340, 84, 26, p);
-            _cmbBitDepth = new ComboBox();
+            MakeLabel("输出位深：", 556, 339, 84, 26, p);
+            _cmbBitDepth = new UiCombo();
             _cmbBitDepth.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbBitDepth.Location = new Point(610, 338);
-            _cmbBitDepth.Size = new Size(190, 28);
+            _cmbBitDepth.Location = new Point(644, 338);
+            _cmbBitDepth.Size = new Size(UiTheme.ComboWidth, 28);
             _cmbBitDepth.Items.Add("自动（按源推荐）");
             _cmbBitDepth.Items.Add("8bit");
             _cmbBitDepth.Items.Add("10bit");
@@ -606,17 +656,17 @@ namespace FixVideoTimeLine
             string text = _lblVideoNote.Text ?? "";
             Size measured = TextRenderer.MeasureText(text, _lblVideoNote.Font,
                 new Size(_lblVideoNote.Width, 0), TextFormatFlags.WordBreak | TextFormatFlags.NoPadding);
-            int h = measured.Height + DpiScaling.S(parent, 4);
-            if (h < DpiScaling.S(parent, 24)) h = DpiScaling.S(parent, 24);
-            int maxBottom = parent.ClientSize.Height - DpiScaling.S(parent, 4);
-            int y = DpiScaling.S(parent, 372);
-            if (y + h > maxBottom) y = Math.Max(DpiScaling.S(parent, 366), maxBottom - h);
-            _lblVideoNote.Location = new Point(DpiScaling.S(parent, 16), y);
+            int h = measured.Height + UiDpi.S(parent, 4);
+            if (h < UiDpi.S(parent, 24)) h = UiDpi.S(parent, 24);
+            int maxBottom = parent.ClientSize.Height - UiDpi.S(parent, 4);
+            int y = UiDpi.S(parent, 372);
+            if (y + h > maxBottom) y = Math.Max(UiDpi.S(parent, 366), maxBottom - h);
+            _lblVideoNote.Location = new Point(UiDpi.S(parent, 16), y);
             _lblVideoNote.Size = new Size(_lblVideoNote.Width,
-                Math.Max(DpiScaling.S(parent, 24), Math.Min(h, maxBottom - y)));
+                Math.Max(UiDpi.S(parent, 24), Math.Min(h, maxBottom - y)));
         }
 
-        private void BuildAudioTab(TabPage p)
+        private void BuildAudioTab(Panel p)
         {
             _lblAudioHint = new Label();
             _lblAudioHint.Location = new Point(16, 14);
@@ -626,7 +676,7 @@ namespace FixVideoTimeLine
 
             _dgvAudio = MakeAudioGrid();
             _dgvAudio.Location = new Point(16, 46);
-            _dgvAudio.Size = new Size(836, 300);
+            _dgvAudio.Size = new Size(836, 286);
             _dgvAudio.CellEndEdit += delegate { OnAudioGridChanged(); };
             _dgvAudio.CurrentCellDirtyStateChanged += delegate
             {
@@ -639,40 +689,45 @@ namespace FixVideoTimeLine
                 if (e.ColumnIndex == 0 || e.ColumnIndex == 5) OnAudioGridChanged();
             };
             _dgvAudio.DataError += delegate(object s, DataGridViewDataErrorEventArgs e) { e.ThrowException = false; };
+            UiGrid.EnableLastColumnDrag(_dgvAudio);
+            UiGrid.MarkLastColumn(_dgvAudio);
+            _dgvAudio.RowsAdded += delegate { ScheduleTableLayout(); };
+            _dgvAudio.RowsRemoved += delegate { ScheduleTableLayout(); };
+            _dgvAudio.VisibleChanged += delegate { ScheduleTableLayout(); };
             p.Controls.Add(_dgvAudio);
 
-            _btnAddExtAudio = MakeButton("添加外部音轨…", 16, 352, 160, 34, p);
+            _btnAddExtAudio = MakeButton("添加外部音轨…", 16, 338, 160, 34, p);
             _btnAddExtAudio.Click += delegate { OnAddExternalAudio(); };
-            _btnRemoveAudio = MakeButton("移除选中音轨", 182, 352, 132, 34, p);
+            _btnRemoveAudio = MakeButton("移除选中音轨", 182, 338, 132, 34, p);
             _btnRemoveAudio.Click += delegate { OnRemoveAudio(); };
             // 统一音频设置行（1 号红框设置项移至按钮下方一行）；所有音轨编码统一采用此设置
-            MakeLabel("统一音频编码：", 16, 394, 104, 26, p);
-            _cmbAudioCodec = new ComboBox();
+            MakeLabel("统一音频编码：", 16, 380, 104, 26, p);
+            _cmbAudioCodec = new UiCombo();
             _cmbAudioCodec.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbAudioCodec.Location = new Point(124, 394);
-            _cmbAudioCodec.Size = new Size(90, 26);
+            _cmbAudioCodec.Location = new Point(124, 380);
+            _cmbAudioCodec.Size = new Size(UiTheme.ComboWidth, 26);
             _cmbAudioCodec.Items.Add("copy"); _cmbAudioCodec.Items.Add("AAC"); _cmbAudioCodec.Items.Add("MP3");
             _cmbAudioCodec.SelectedIndexChanged += delegate { OnUniformAudioChanged(); };
             p.Controls.Add(_cmbAudioCodec);
-            MakeLabel("码率：", 222, 394, 44, 26, p);
-            _cmbAudioBitrate = new ComboBox();
+            MakeLabel("码率：", 292, 380, 44, 26, p);
+            _cmbAudioBitrate = new UiCombo();
             _cmbAudioBitrate.DropDownStyle = ComboBoxStyle.DropDown;
-            _cmbAudioBitrate.Location = new Point(270, 394);
-            _cmbAudioBitrate.Size = new Size(86, 26);
+            _cmbAudioBitrate.Location = new Point(340, 380);
+            _cmbAudioBitrate.Size = new Size(UiTheme.ComboWidth, 26);
             string[] brs = EncodePlanner.AudioBitratePresetLabels();
             for (int i = 0; i < brs.Length; i++) _cmbAudioBitrate.Items.Add(brs[i]);
             _cmbAudioBitrate.TextChanged += delegate { OnUniformAudioChanged(); };
             p.Controls.Add(_cmbAudioBitrate);
-            MakeLabel("采样率：", 364, 394, 56, 26, p);
-            _cmbAudioSampleRate = new ComboBox();
+            MakeLabel("采样率：", 510, 380, 56, 26, p);
+            _cmbAudioSampleRate = new UiCombo();
             _cmbAudioSampleRate.DropDownStyle = ComboBoxStyle.DropDown;
-            _cmbAudioSampleRate.Location = new Point(424, 394);
-            _cmbAudioSampleRate.Size = new Size(96, 26);
+            _cmbAudioSampleRate.Location = new Point(570, 380);
+            _cmbAudioSampleRate.Size = new Size(UiTheme.ComboWidth, 26);
             string[] srs = EncodePlanner.SampleRatePresetLabels();
             for (int i = 0; i < srs.Length; i++) _cmbAudioSampleRate.Items.Add(srs[i]);
             _cmbAudioSampleRate.TextChanged += delegate { OnUniformAudioChanged(); };
             p.Controls.Add(_cmbAudioSampleRate);
-            _lblAudioUniformNote = MakeLabel("", 528, 394, 308, 26, p);
+            _lblAudioUniformNote = MakeLabel("", 16, 414, 820, 24, p);
             _lblAudioUniformNote.ForeColor = Color.FromArgb(0x66, 0x66, 0x66);
         }
 
@@ -686,8 +741,14 @@ namespace FixVideoTimeLine
             g.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
             g.MultiSelect = false;
             g.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.None;
+            g.AllowUserToResizeColumns = true;
             g.BackgroundColor = SystemColors.Window;
             g.EditMode = DataGridViewEditMode.EditOnEnter;
+            g.ColumnWidthChanged += delegate(object s, DataGridViewColumnEventArgs e)
+            {
+                // 构造期加列会触发本事件，句柄未创建前不视为用户拖动
+                if (!_uiLoading && g.IsHandleCreated) _audioColsCustomized = true;
+            };
 
             var c0 = new DataGridViewCheckBoxColumn();
             c0.HeaderText = "保留"; c0.Width = 52;
@@ -700,7 +761,7 @@ namespace FixVideoTimeLine
             var c4 = new DataGridViewTextBoxColumn();
             c4.HeaderText = "原始采样率"; c4.Width = 96; c4.ReadOnly = true;
             var c5 = new DataGridViewTextBoxColumn();
-            c5.HeaderText = "负数提前/正数延后(秒)"; c5.Width = 150;
+            c5.HeaderText = "负数提前/正数延后(秒)"; c5.Width = 164;
             var c6 = new DataGridViewTextBoxColumn();
             c6.HeaderText = "备注"; c6.Width = 130; c6.ReadOnly = true;
             g.Columns.Add(c0); g.Columns.Add(c1); g.Columns.Add(c2); g.Columns.Add(c3);
@@ -804,11 +865,13 @@ namespace FixVideoTimeLine
             }
         }
 
-        private NumericUpDown MakeNum(int x, int y, int w, decimal min, decimal max, decimal val, int decimals, Control parent)
+        private UiNumeric MakeNum(int x, int y, int w, decimal min, decimal max, decimal val, int decimals, Control parent)
         {
-            var n = new NumericUpDown();
+            // v3.4：原生 NumericUpDown 换成与 UiText 同款的自绘数值框（圆角浅边框 + 右侧上下箭头步进）
+            var n = new UiNumeric();
             n.Location = new Point(x, y);
-            n.Size = new Size(w, 24);
+            n.Size = new Size(w, 26);
+            n.BackColor = UiTheme.CardBack;
             n.Minimum = min;
             n.Maximum = max;
             n.DecimalPlaces = decimals;
@@ -819,57 +882,58 @@ namespace FixVideoTimeLine
             return n;
         }
 
-        private void BuildSubtitleTab(TabPage p)
+        private void BuildSubtitleTab(Panel p)
         {
-            MakeLabel("字幕处理：", 16, 20, 84, 26, p);
-            _cmbSubMode = new ComboBox();
+            MakeLabel("字幕处理：", 16, 19, 84, 26, p);
+            _cmbSubMode = new UiCombo();
             _cmbSubMode.DropDownStyle = ComboBoxStyle.DropDownList;
             _cmbSubMode.Location = new Point(104, 18);
-            _cmbSubMode.Size = new Size(200, 28);
+            _cmbSubMode.Size = new Size(UiTheme.ComboWidth, 28);
             _cmbSubMode.Items.Add("不处理");
             _cmbSubMode.Items.Add("烧录（硬字幕）");
             _cmbSubMode.Items.Add("MKV 软字幕（封装）");
             _cmbSubMode.SelectedIndexChanged += delegate { OnSubModeChanged(); };
             p.Controls.Add(_cmbSubMode);
             _lblSubNote = new Label();
-            _lblSubNote.Location = new Point(322, 20);
-            _lblSubNote.Size = new Size(520, 26);
+            _lblSubNote.Location = new Point(280, 19);
+            _lblSubNote.Size = new Size(560, 26);
+            _lblSubNote.TextAlign = ContentAlignment.MiddleLeft;   // v3.5：与左侧下拉框垂直中心对齐（32）
             _lblSubNote.ForeColor = Color.FromArgb(0xB0, 0x50, 0x00);
             p.Controls.Add(_lblSubNote);
 
-            _grpBurn = MakeGroup("烧录字幕", 16, 62, 836, 368, p);
-            MakeLabel("来源：", 16, 28, 48, 24, _grpBurn);
-            _cmbBurnSource = new ComboBox();
+            _grpBurn = MakeGroup("", 16, 62, 836, 368, p);
+            MakeLabel("来源：", 16, 25, 48, 24, _grpBurn);
+            _cmbBurnSource = new UiCombo();
             _cmbBurnSource.DropDownStyle = ComboBoxStyle.DropDownList;
             _cmbBurnSource.Location = new Point(72, 24);
-            _cmbBurnSource.Size = new Size(150, 26);
+            _cmbBurnSource.Size = new Size(UiTheme.ComboWidth, 26);
             _cmbBurnSource.Items.Add("外部字幕文件");
             _cmbBurnSource.Items.Add("内嵌字幕轨");
             _cmbBurnSource.SelectedIndexChanged += delegate { OnBurnSourceChanged(); };
             _grpBurn.Controls.Add(_cmbBurnSource);
 
-            _txtBurnFile = new TextBox();
-            _txtBurnFile.Location = new Point(234, 24);
-            _txtBurnFile.Size = new Size(430, 26);
+            _txtBurnFile = new UiText();
+            _txtBurnFile.Location = new Point(242, 24);
+            _txtBurnFile.Size = new Size(482, 26);
             _grpBurn.Controls.Add(_txtBurnFile);
             _btnPickBurnFile = new Button();
             _btnPickBurnFile.Text = "选择…";
-            _btnPickBurnFile.Location = new Point(674, 22);
-            _btnPickBurnFile.Size = new Size(140, 30);
+            _btnPickBurnFile.Location = new Point(734, 22);
+            _btnPickBurnFile.Size = new Size(80, 30);
             _btnPickBurnFile.Click += delegate { OnPickBurnFile(); };
             _grpBurn.Controls.Add(_btnPickBurnFile);
 
-            MakeLabel("内嵌字幕轨：", 16, 74, 96, 24, _grpBurn);
-            _cmbBurnEmbedded = new ComboBox();
+            MakeLabel("内嵌字幕轨：", 16, 71, 96, 24, _grpBurn);
+            _cmbBurnEmbedded = new UiCombo();
             _cmbBurnEmbedded.DropDownStyle = ComboBoxStyle.DropDownList;
             _cmbBurnEmbedded.Location = new Point(120, 70);
-            _cmbBurnEmbedded.Size = new Size(420, 26);
+            _cmbBurnEmbedded.Size = new Size(UiTheme.ComboWidth, 26);
             _cmbBurnEmbedded.SelectedIndexChanged += delegate { OnBurnEmbeddedChanged(); };
             _grpBurn.Controls.Add(_cmbBurnEmbedded);
-            MakeLabel("提前/延后(秒)：", 556, 74, 110, 24, _grpBurn);
-            _txtBurnDelay = new TextBox();
-            _txtBurnDelay.Location = new Point(674, 70);
-            _txtBurnDelay.Size = new Size(110, 26);
+            MakeLabel("负数提前/正数延后(秒)：", 288, 71, 156, 24, _grpBurn);
+            _txtBurnDelay = new UiText();
+            _txtBurnDelay.Location = new Point(452, 70);
+            _txtBurnDelay.Size = new Size(120, 26);
             _txtBurnDelay.Leave += delegate { OnBurnDelayEdited(); };
             _grpBurn.Controls.Add(_txtBurnDelay);
 
@@ -877,69 +941,70 @@ namespace FixVideoTimeLine
             _pnlSrtStyle = new Panel();
             _pnlSrtStyle.Location = new Point(8, 104);
             _pnlSrtStyle.Size = new Size(820, 256);
+            _pnlSrtStyle.BackColor = UiTheme.CardBack;
             _grpBurn.Controls.Add(_pnlSrtStyle);
 
             MakeLabel("SRT 样式（仅 SRT 字幕使用；ASS/SSA 使用文件自带样式）：", 6, 4, 560, 22, _pnlSrtStyle);
-            MakeLabel("字体", 6, 42, 38, 24, _pnlSrtStyle);
-            _txtFont = new TextBox();
+            MakeLabel("字体", 6, 39, 38, 24, _pnlSrtStyle);
+            _txtFont = new UiText();
             _txtFont.Location = new Point(52, 38);
             _txtFont.Size = new Size(150, 26);
             _txtFont.Leave += delegate { OnSubtitleStyleChanged(); };
             _pnlSrtStyle.Controls.Add(_txtFont);
-            MakeLabel("字号", 226, 42, 38, 24, _pnlSrtStyle);
+            MakeLabel("字号", 226, 39, 38, 24, _pnlSrtStyle);
             _numFontSize = MakeNum(270, 38, 68, 6, 300, 24, 0, _pnlSrtStyle);
-            MakeLabel("主色", 368, 42, 38, 24, _pnlSrtStyle);
+            MakeLabel("主色", 368, 39, 38, 24, _pnlSrtStyle);
             _btnPrimaryColor = new Button();
             _btnPrimaryColor.Location = new Point(414, 38);
-            _btnPrimaryColor.Size = new Size(110, 28);
+            _btnPrimaryColor.Size = new Size(110, 26);
             _btnPrimaryColor.Click += delegate { OnPickColor(true); };
             _pnlSrtStyle.Controls.Add(_btnPrimaryColor);
-            MakeLabel("描边色", 554, 42, 52, 24, _pnlSrtStyle);
+            MakeLabel("描边色", 554, 39, 52, 24, _pnlSrtStyle);
             _btnOutlineColor = new Button();
             _btnOutlineColor.Location = new Point(614, 38);
-            _btnOutlineColor.Size = new Size(110, 28);
+            _btnOutlineColor.Size = new Size(110, 26);
             _btnOutlineColor.Click += delegate { OnPickColor(false); };
             _pnlSrtStyle.Controls.Add(_btnOutlineColor);
 
-            MakeLabel("描边宽", 6, 86, 56, 24, _pnlSrtStyle);
+            MakeLabel("描边宽", 6, 83, 56, 24, _pnlSrtStyle);
             _numOutlineW = MakeNum(68, 82, 66, 0, 20, 1.0m, 1, _pnlSrtStyle);
-            MakeLabel("阴影", 158, 86, 38, 24, _pnlSrtStyle);
+            MakeLabel("阴影", 158, 83, 38, 24, _pnlSrtStyle);
             _numShadow = MakeNum(202, 82, 66, 0, 20, 1.0m, 1, _pnlSrtStyle);
-            MakeLabel("对齐", 292, 86, 38, 24, _pnlSrtStyle);
-            _cmbAlign = new ComboBox();
+            MakeLabel("对齐", 292, 83, 38, 24, _pnlSrtStyle);
+            _cmbAlign = new UiCombo();
             _cmbAlign.DropDownStyle = ComboBoxStyle.DropDownList;
             _cmbAlign.Location = new Point(336, 82);
-            _cmbAlign.Size = new Size(100, 26);
+            _cmbAlign.Size = new Size(UiTheme.ComboWidth, 26);
             _cmbAlign.Items.Add("左上"); _cmbAlign.Items.Add("上中"); _cmbAlign.Items.Add("右上");
             _cmbAlign.Items.Add("左中"); _cmbAlign.Items.Add("居中"); _cmbAlign.Items.Add("右中");
             _cmbAlign.Items.Add("左下"); _cmbAlign.Items.Add("下中"); _cmbAlign.Items.Add("右下");
             _cmbAlign.SelectedIndexChanged += delegate { OnSubtitleStyleChanged(); };
             _pnlSrtStyle.Controls.Add(_cmbAlign);
 
-            MakeLabel("边距左", 6, 130, 56, 24, _pnlSrtStyle);
+            MakeLabel("边距左", 6, 127, 56, 24, _pnlSrtStyle);
             _numMarginL = MakeNum(68, 126, 66, 0, 500, 10, 0, _pnlSrtStyle);
-            MakeLabel("边距右", 156, 130, 56, 24, _pnlSrtStyle);
+            MakeLabel("边距右", 156, 127, 56, 24, _pnlSrtStyle);
             _numMarginR = MakeNum(216, 126, 66, 0, 500, 10, 0, _pnlSrtStyle);
-            MakeLabel("垂直边距", 304, 130, 72, 24, _pnlSrtStyle);
+            MakeLabel("垂直边距", 304, 127, 72, 24, _pnlSrtStyle);
             _numMarginV = MakeNum(382, 126, 66, 0, 500, 20, 0, _pnlSrtStyle);
 
             var lblStyleNote = new Label();
-            lblStyleNote.Text = "说明：SRT 样式通过 libass 强制样式生效；时间为正 = 字幕延后出现，负 = 提前出现。";
+            lblStyleNote.Text = "说明：SRT 样式通过 libass 强制样式生效；时间为负 = 字幕提前出现，为正 = 延后出现。";
             lblStyleNote.Location = new Point(6, 174);
             lblStyleNote.Size = new Size(800, 56);
             lblStyleNote.ForeColor = Color.FromArgb(0x66, 0x66, 0x66);
             _pnlSrtStyle.Controls.Add(lblStyleNote);
 
             _lblAssNote = new Label();
-            _lblAssNote.Text = "当前为 ASS/SSA 字幕：使用文件自带样式，无需设置 SRT 样式参数（字体/字号/颜色/描边/阴影/对齐/边距）。\r\n"
-                + "如需修改样式请在字幕文件内调整；「提前/延后(秒)」对 ASS/SSA 同样生效。";
+            _lblAssNote.Text = "当前字幕格式不是 SRT（如 ASS/SSA/VTT 等）：使用文件自带样式，无需设置 SRT 样式参数（字体/字号/颜色/描边/阴影/对齐/边距）。\r\n"
+                + "如需修改样式请在字幕文件内调整；「负数提前/正数延后(秒)」对其它格式同样生效。";
             _lblAssNote.Location = new Point(16, 112);
             _lblAssNote.Size = new Size(800, 56);
             _lblAssNote.ForeColor = Color.FromArgb(0x55, 0x55, 0x55);
             _lblAssNote.Visible = false;
             _grpBurn.Controls.Add(_lblAssNote);
 
-            _grpSoft = MakeGroup("MKV 软字幕（封装，不重渲染）", 16, 62, 836, 368, p);
+            _grpSoft = MakeGroup("", 16, 62, 836, 368, p);
             _dgvSoft = new DataGridView();
             _dgvSoft.AllowUserToAddRows = false;
             _dgvSoft.AllowUserToDeleteRows = false;
@@ -948,12 +1013,17 @@ namespace FixVideoTimeLine
             _dgvSoft.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
             _dgvSoft.MultiSelect = false;
             _dgvSoft.BackgroundColor = SystemColors.Window;
+            _dgvSoft.AllowUserToResizeColumns = true;
+            _dgvSoft.ColumnWidthChanged += delegate(object s, DataGridViewColumnEventArgs e)
+            {
+                if (!_uiLoading && _dgvSoft.IsHandleCreated) _softColsCustomized = true;
+            };
             _dgvSoft.Location = new Point(14, 24);
             _dgvSoft.Size = new Size(808, 250);
             var sc0 = new DataGridViewCheckBoxColumn(); sc0.HeaderText = "保留"; sc0.Width = 50;
             var sc1 = new DataGridViewTextBoxColumn(); sc1.HeaderText = "来源"; sc1.Width = 280; sc1.ReadOnly = true;
             var sc2 = new DataGridViewTextBoxColumn(); sc2.HeaderText = "编码"; sc2.Width = 90; sc2.ReadOnly = true;
-            var sc3 = new DataGridViewTextBoxColumn(); sc3.HeaderText = "提前/延后(秒)"; sc3.Width = 130;
+            var sc3 = new DataGridViewTextBoxColumn(); sc3.HeaderText = "负数提前/正数延后(秒)"; sc3.Width = 164;
             var sc4 = new DataGridViewTextBoxColumn(); sc4.HeaderText = "备注"; sc4.Width = 250; sc4.ReadOnly = true;
             _dgvSoft.Columns.Add(sc0); _dgvSoft.Columns.Add(sc1); _dgvSoft.Columns.Add(sc2); _dgvSoft.Columns.Add(sc3); _dgvSoft.Columns.Add(sc4);
             _dgvSoft.CellEndEdit += delegate { OnSoftGridChanged(); };
@@ -968,6 +1038,12 @@ namespace FixVideoTimeLine
                 if (e.ColumnIndex == 0) OnSoftGridChanged();
             };
             _dgvSoft.DataError += delegate(object s, DataGridViewDataErrorEventArgs e) { e.ThrowException = false; };
+            _dgvSoft.SelectionChanged += delegate { LoadSoftTrackSettings(); };
+            UiGrid.EnableLastColumnDrag(_dgvSoft);
+            UiGrid.MarkLastColumn(_dgvSoft);
+            _dgvSoft.RowsAdded += delegate { ScheduleTableLayout(); };
+            _dgvSoft.RowsRemoved += delegate { ScheduleTableLayout(); };
+            _dgvSoft.VisibleChanged += delegate { ScheduleTableLayout(); };
             _grpSoft.Controls.Add(_dgvSoft);
             _btnAddSoftSub = new Button();
             _btnAddSoftSub.Text = "添加外部字幕…";
@@ -983,59 +1059,81 @@ namespace FixVideoTimeLine
             _grpSoft.Controls.Add(_btnRemoveSoftSub);
             var softNote = new Label();
             softNote.Text = "软字幕可多条，仅 MKV；位图字幕仅原样搬运，不能偏移。";
-            softNote.Location = new Point(332, 288);
+            softNote.Location = new Point(332, 287);
             softNote.Size = new Size(490, 26);
+            softNote.TextAlign = ContentAlignment.MiddleLeft;   // v3.5：与左侧按钮垂直中心对齐
             softNote.ForeColor = Color.FromArgb(0x66, 0x66, 0x66);
             _grpSoft.Controls.Add(softNote);
+
+            // 选中字幕轨逐轨设置：默认轨/强制轨/轨道名称/语言（随 MKV 软字幕封装写入元数据与 disposition）
+            MakeLabel("选中轨道：", 14, 324, 84, 24, _grpSoft).TextAlign = ContentAlignment.MiddleLeft;
+            _chkSubDefault = new CheckBox();
+            _chkSubDefault.Text = "默认轨";
+            _chkSubDefault.Location = new Point(104, 324);
+            _chkSubDefault.Size = new Size(76, 24);
+            _chkSubDefault.CheckedChanged += delegate { OnSoftTrackSettingChanged(); };
+            _grpSoft.Controls.Add(_chkSubDefault);
+            _chkSubForced = new CheckBox();
+            _chkSubForced.Text = "强制轨";
+            _chkSubForced.Location = new Point(186, 324);
+            _chkSubForced.Size = new Size(76, 24);
+            _chkSubForced.CheckedChanged += delegate { OnSoftTrackSettingChanged(); };
+            _grpSoft.Controls.Add(_chkSubForced);
+            MakeLabel("轨道名称：", 276, 326, 76, 22, _grpSoft).TextAlign = ContentAlignment.MiddleLeft;
+            _txtSubName = MakeText(356, 324, 230, 26, _grpSoft);
+            _txtSubName.TextChanged += delegate { OnSoftTrackSettingChanged(); };
+            MakeLabel("语言：", 602, 326, 60, 22, _grpSoft).TextAlign = ContentAlignment.MiddleLeft;
+            _txtSubLang = MakeText(666, 324, 156, 26, _grpSoft);
+            _txtSubLang.TextChanged += delegate { OnSoftTrackSettingChanged(); };
         }
 
         // ======================= 封面页（v2.6） =======================
 
-        private void BuildCoverTab(TabPage p)
+        private void BuildCoverTab(Panel p)
         {
-            var grpSrc = MakeGroup("封面来源", 16, 12, 836, 180, p);
-            _rbCoverNone = new RadioButton();
-            _rbCoverNone.Text = "不使用封面";
-            _rbCoverNone.Location = new Point(16, 28);
-            _rbCoverNone.Size = new Size(150, 26);
-            _rbCoverNone.Checked = true;
-            _rbCoverNone.CheckedChanged += delegate { OnCoverModeChanged(); };
-            grpSrc.Controls.Add(_rbCoverNone);
+            // v3.2 封面页重排：上方一行「封面来源」下拉（不使用 / 图片文件 / 视频帧）+ 图片路径行，
+            // 取帧滑块与时间行，下方整块留给预览框（尽可能高，便于看清封面）。
+            MakeLabel("封面来源：", 16, 15, 84, 26, p);
+            _cmbCoverMode = new UiCombo();
+            _cmbCoverMode.DropDownStyle = ComboBoxStyle.DropDownList;
+            _cmbCoverMode.Location = new Point(104, 14);
+            _cmbCoverMode.Size = new Size(280, 28);
+            _cmbCoverMode.Items.Add("不使用封面");
+            _cmbCoverMode.Items.Add("使用图片文件（jpg / png / bmp）");
+            _cmbCoverMode.Items.Add("使用视频中的某一帧（按源视频时间轴）");
+            _cmbCoverMode.SelectedIndex = 0;
+            _cmbCoverMode.SelectedIndexChanged += delegate { OnCoverModeChanged(); };
+            p.Controls.Add(_cmbCoverMode);
 
-            _rbCoverImage = new RadioButton();
-            _rbCoverImage.Text = "使用图片文件（jpg / png / bmp）";
-            _rbCoverImage.Location = new Point(16, 68);
-            _rbCoverImage.Size = new Size(260, 26);
-            _rbCoverImage.CheckedChanged += delegate { OnCoverModeChanged(); };
-            grpSrc.Controls.Add(_rbCoverImage);
-            _txtCoverImage = new TextBox();
-            _txtCoverImage.Location = new Point(36, 102);
-            _txtCoverImage.Size = new Size(640, 28);
+            _lblCoverNoneHint = MakeLabel("不添加封面（保持源视频原有封面状态）。", 400, 15, 440, 26, p);
+            _lblCoverNoneHint.ForeColor = Color.FromArgb(0x66, 0x66, 0x66);
+
+            // 注：InitializeUi 末尾 CompactAllGroups(this,12) 会把组内子控件上移 12、组高减 12，这里按补偿后的最终位置写
+            var grpSrc = MakeGroup("", 16, 50, 836, 76, p);
+            _grpCoverSrc = grpSrc;
+            MakeLabel("图片文件：", 16, 30, 68, 26, grpSrc);
+            _txtCoverImage = new UiText();
+            _txtCoverImage.Location = new Point(88, 30);
+            _txtCoverImage.Size = new Size(626, 26);
             _txtCoverImage.TextChanged += delegate { OnCoverImageTextChanged(); };
             grpSrc.Controls.Add(_txtCoverImage);
-            _btnPickCoverImage = MakeButton("浏览…", 686, 100, 100, 32, grpSrc);
+            _btnPickCoverImage = MakeButton("浏览…", 724, 28, 90, 30, grpSrc);
             _btnPickCoverImage.Click += delegate { OnPickCoverImage(); };
 
-            _rbCoverFrame = new RadioButton();
-            _rbCoverFrame.Text = "使用视频中的某一帧（按源视频时间轴）";
-            _rbCoverFrame.Location = new Point(16, 142);
-            _rbCoverFrame.Size = new Size(340, 26);
-            _rbCoverFrame.CheckedChanged += delegate { OnCoverModeChanged(); };
-            grpSrc.Controls.Add(_rbCoverFrame);
-
-            var grpFrame = MakeGroup("取帧时间", 16, 200, 836, 104, p);
-            _barCoverFrame = new TrimTrackBar();
-            _barCoverFrame.Location = new Point(14, 30);
-            _barCoverFrame.Size = new Size(600, 40);
+            var grpFrame = MakeGroup("", 16, 122, 836, 100, p);
+            _grpCoverFrame = grpFrame;
+            _barCoverFrame = new UiTrackBar();
+            _barCoverFrame.Location = new Point(14, 22);
+            _barCoverFrame.Size = new Size(626, 38);
             _barCoverFrame.Minimum = 0;
             _barCoverFrame.Maximum = 1000;
             _barCoverFrame.ValueChanged += delegate { OnCoverBarChanged(); };
             _barCoverFrame.DragEnded += delegate { OnCoverBarDragEnded(); };
             grpFrame.Controls.Add(_barCoverFrame);
-            MakeLabel("时间(秒)：", 626, 34, 78, 26, grpFrame);
-            _txtCoverFrameSec = new TextBox();
-            _txtCoverFrameSec.Location = new Point(706, 34);
-            _txtCoverFrameSec.Size = new Size(84, 26);
+            _lblCoverTime = MakeLabel("时间(秒)：", 654, 28, 70, 26, grpFrame);
+            _txtCoverFrameSec = new UiText();
+            _txtCoverFrameSec.Location = new Point(728, 28);
+            _txtCoverFrameSec.Size = new Size(92, 26);
             _txtCoverFrameSec.TextAlign = HorizontalAlignment.Right;
             _txtCoverFrameSec.Text = "0";
             _txtCoverFrameSec.Leave += delegate { OnCoverFrameSecLeave(); };
@@ -1045,19 +1143,31 @@ namespace FixVideoTimeLine
             };
             grpFrame.Controls.Add(_txtCoverFrameSec);
             _lblCoverNote = new Label();
-            _lblCoverNote.Location = new Point(16, 70);
-            _lblCoverNote.Size = new Size(804, 30);
+            _lblCoverNote.Location = new Point(16, 62);
+            _lblCoverNote.Size = new Size(804, 26);
             _lblCoverNote.ForeColor = Color.FromArgb(0x66, 0x66, 0x66);
             grpFrame.Controls.Add(_lblCoverNote);
 
-            var grpPrev = MakeGroup("封面预览（按成片分辨率拉伸后显示）", 16, 312, 836, 104, p);
+            var grpPrev = MakeGroup("", 16, 206, 836, 236, p);
+            _grpCoverPrev = grpPrev;
             _picCover = new PictureBox();
-            _picCover.Location = new Point(16, 22);
-            _picCover.Size = new Size(804, 72);
+            _picCover.Location = new Point(14, 22);
+            _picCover.Size = new Size(808, 204);
             _picCover.SizeMode = PictureBoxSizeMode.Zoom;
-            _picCover.BackColor = Color.FromArgb(0xF2, 0xF2, 0xF2);
-            _picCover.BorderStyle = BorderStyle.FixedSingle;
+            _picCover.BackColor = Color.FromArgb(0xF7, 0xF7, 0xF7);
+            _picCover.BorderStyle = BorderStyle.None;
             grpPrev.Controls.Add(_picCover);
+            _picCover.Paint += delegate(object s, PaintEventArgs pe)
+            {
+                pe.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                Rectangle r = new Rectangle(0, 0, _picCover.Width - 1, _picCover.Height - 1);
+                using (System.Drawing.Drawing2D.GraphicsPath gp = UiTheme.RoundedPath(r, _picCover.LogicalToDeviceUnits(UiTheme.Radius)))
+                using (Pen pen = new Pen(UiTheme.CardBorder, 1f))
+                    pe.Graphics.DrawPath(pen, gp);
+            };
+
+            // 初始即按「封面来源」选项决定三组显示/隐藏（默认「不使用封面」→ 全部隐藏）
+            UpdateCoverModeUi();
         }
 
         private static int CoverModeToIndex(CoverMode m)
@@ -1096,9 +1206,7 @@ namespace FixVideoTimeLine
             try
             {
                 int idx = CoverModeToIndex(c.Mode);
-                _rbCoverNone.Checked = idx == 0;
-                _rbCoverImage.Checked = idx == 1;
-                _rbCoverFrame.Checked = idx == 2;
+                _cmbCoverMode.SelectedIndex = idx;
                 _txtCoverImage.Text = c.ImagePath ?? "";
                 _txtCoverFrameSec.Text = c.FrameSeconds.ToString("0.###", CultureInfo.InvariantCulture);
                 double dur = t != null && t.SourceInfo != null ? t.SourceInfo.DurationSeconds : 0;
@@ -1106,6 +1214,8 @@ namespace FixVideoTimeLine
                 _barCoverFrame.Value = FrameSecondsToBar(c.FrameSeconds, dur);
             }
             finally { _uiLoading = false; }
+            // 载入任务/配置后按「封面来源」选项决定三组显示/隐藏
+            UpdateCoverModeUi();
             RefreshCoverPanels();
             RequestCoverPreview();
         }
@@ -1130,14 +1240,17 @@ namespace FixVideoTimeLine
         /// <summary>按当前模式与任务状态刷新封面页控件使能、提示文字。</summary>
         private void RefreshCoverPanels()
         {
-            if (_rbCoverNone == null) return;
-            CoverMode mode = _rbCoverNone.Checked ? CoverMode.None : (_rbCoverImage.Checked ? CoverMode.Image : CoverMode.Frame);
+            if (_cmbCoverMode == null) return;
+            CoverMode mode = IndexToCoverMode(_cmbCoverMode.SelectedIndex);
+            bool none = mode == CoverMode.None;
             bool image = mode == CoverMode.Image;
             bool frame = mode == CoverMode.Frame;
+            _lblCoverNoneHint.Visible = none;
             _txtCoverImage.Enabled = image;
             _btnPickCoverImage.Enabled = image;
             _barCoverFrame.Enabled = frame;
             _txtCoverFrameSec.Enabled = frame;
+            _lblCoverTime.Enabled = frame;
             EncodeTask t = ActiveTask();
             double dur = t != null && t.SourceInfo != null ? t.SourceInfo.DurationSeconds : 0;
             if (t == null)
@@ -1161,7 +1274,7 @@ namespace FixVideoTimeLine
                 else
                 {
                     _lblCoverNote.Text = "封面将强制转换为成片分辨率 " + size + "（宽高比不一致时直接拉伸），格式 " + fmt
-                        + "；" + durText + "。取帧应用当前旋转与裁切，不烧录字幕。";
+                        + "；" + durText + "。取帧应用当前旋转、翻转与裁切，不烧录字幕。";
                     _lblCoverNote.ForeColor = Color.FromArgb(0x66, 0x66, 0x66);
                 }
             }
@@ -1169,12 +1282,23 @@ namespace FixVideoTimeLine
 
         private void OnCoverModeChanged()
         {
+            // 「不使用封面」时隐藏 图片文件/取帧/预览 三个组（按需显示）
+            UpdateCoverModeUi();
             if (_uiLoading) return;
             CoverSpec c = ActiveCover();
-            c.Mode = _rbCoverNone.Checked ? CoverMode.None
-                : (_rbCoverImage.Checked ? CoverMode.Image : CoverMode.Frame);
+            c.Mode = IndexToCoverMode(_cmbCoverMode.SelectedIndex);
             if (c.Mode == CoverMode.Frame && c.FrameSeconds < 0) c.FrameSeconds = 0;
             CommitCoverChange();
+        }
+
+        /// <summary>封面来源变化时按需显示/隐藏图片文件、取帧与预览组。</summary>
+        private void UpdateCoverModeUi()
+        {
+            if (_grpCoverSrc == null || _grpCoverFrame == null || _grpCoverPrev == null || _cmbCoverMode == null) return;
+            bool show = _cmbCoverMode.SelectedIndex > 0;
+            _grpCoverSrc.Visible = show;
+            _grpCoverFrame.Visible = show;
+            _grpCoverPrev.Visible = show;
         }
 
         private void OnCoverImageTextChanged()
@@ -1186,7 +1310,7 @@ namespace FixVideoTimeLine
             {
                 // 手动输入路径即视为选择图片模式
                 _uiLoading = true;
-                try { _rbCoverImage.Checked = true; } finally { _uiLoading = false; }
+                try { _cmbCoverMode.SelectedIndex = 1; } finally { _uiLoading = false; }
                 c.Mode = CoverMode.Image;
             }
             CommitCoverChange();
@@ -1261,7 +1385,7 @@ namespace FixVideoTimeLine
                 _uiLoading = true;
                 try
                 {
-                    _rbCoverImage.Checked = true;
+                    _cmbCoverMode.SelectedIndex = 1;
                     _txtCoverImage.Text = dlg.FileName;
                 }
                 finally { _uiLoading = false; }
@@ -1409,23 +1533,24 @@ namespace FixVideoTimeLine
             if (old != null) { try { old.Dispose(); } catch { } }
         }
 
-        private void BuildConfigTab(TabPage p)
+        private void BuildConfigTab(Panel p)
         {
             MakeLabel("配置组：", 16, 24, 72, 28, p);
-            _cmbProfile = new ComboBox();
+            _cmbProfile = new UiCombo();
             _cmbProfile.DropDownStyle = ComboBoxStyle.DropDownList;
             _cmbProfile.Location = new Point(96, 24);
-            _cmbProfile.Size = new Size(220, 28);
+            _cmbProfile.Size = new Size(UiTheme.ComboWidth, 28);
             _cmbProfile.SelectedIndexChanged += delegate { OnProfileSelected(); };
             p.Controls.Add(_cmbProfile);
 
-            _btnProfileSaveAs = MakeButton("另存为新配置…", 334, 22, 140, 30, p);
+            // v3.4：四个配置组按钮统一宽 100、间距 6（视觉整齐）
+            _btnProfileSaveAs = MakeButton("另存为新配置…", 334, 23, 100, 30, p);
             _btnProfileSaveAs.Click += delegate { OnProfileSaveAs(); };
-            _btnProfileSave = MakeButton("保存修改", 480, 22, 100, 30, p);
+            _btnProfileSave = MakeButton("保存修改", 440, 23, 100, 30, p);
             _btnProfileSave.Click += delegate { OnProfileSave(); };
-            _btnProfileRename = MakeButton("重命名", 586, 22, 90, 30, p);
+            _btnProfileRename = MakeButton("重命名", 546, 23, 100, 30, p);
             _btnProfileRename.Click += delegate { OnProfileRename(); };
-            _btnProfileDelete = MakeButton("删除", 682, 22, 84, 30, p);
+            _btnProfileDelete = MakeButton("删除", 652, 23, 100, 30, p);
             _btnProfileDelete.Click += delegate { OnProfileDelete(); };
 
             _lblConfigInfo = new Label();
@@ -1434,13 +1559,13 @@ namespace FixVideoTimeLine
             _lblConfigInfo.ForeColor = Color.FromArgb(0x55, 0x55, 0x55);
             p.Controls.Add(_lblConfigInfo);
             _lblConfigInfo.Text =
-                "配置组保存：视频（编码格式、硬/软、硬件编码器、分辨率、帧率、目标码率、预设、输出容器、视频旋转）、\r\n"
+                "配置组保存：视频（编码格式、硬/软、硬件编码器、分辨率、帧率、目标码率、预设、输出容器、视频旋转、水平/垂直翻转）、\r\n"
                 + "　　　　　　音频默认策略、字幕处理方式与 SRT 样式、并发数。\r\n"
                 + "不包含：单个任务的源文件/目标文件路径、「覆盖原文件」勾选、视频封面（图片路径/取帧时刻，这些属于具体任务，随队列保存）。\r\n\r\n"
                 + "切换配置组只影响之后新加入队列的任务；已在队列里的任务保持各自参数快照。\r\n"
                 + "内置「默认」配置不可删除、不可重命名，但可以修改内容。\r\n\r\n"
                 + "配置文件位置：\r\n" + _configPath + "\r\n\r\n"
-                + "队列下方的三个按钮可手工保存 / 读取 / 清除队列；队列文件位置：\r\n"
+                + "队列下方的「加入 / 保存 / 读取 / 清除」四个按钮分别用于把当前设置加入队列、手工保存 / 读取 / 清除队列；队列文件位置：\r\n"
                 + _queuePath + "\r\n\r\n"
                 + "配置组里保存的硬件编码器在当前机器不可用时，不阻止切换、不修改配置内容，\r\n"
                 + "该配置生效时自动按软件编码执行并在视频页显著提示。";
@@ -1448,29 +1573,29 @@ namespace FixVideoTimeLine
 
         private void BuildQueuePanel()
         {
-            var g = MakeGroup("队列", 890, 8, 382, 470, this);
+            // 队列：无标题圆角卡片 + 自绘现代表格（v3.1 去掉 ListView 的方形内框与系统表头）
+            // 注：InitializeUi 末尾 UiTheme.CompactAllGroups(this, 12) 会把本组子控件上移 12、组高减 12，
+            // 这里按「补偿后」的最终位置写：列表自绘整张圆角卡片（CardEdge）铺满 (0,12,382,470)，底部 4 个按钮 y=447 置顶显示（BringToFront）、卡片最终高 470
+            var g = MakeGroup("", 890, 8, 382, 482, this);
+            UiTheme.SkinGroupPlain(g);
             g.Anchor = AnchorStyles.Top | AnchorStyles.Right;
 
-            _lvQueue = new ListView();
-            _lvQueue.Location = new Point(10, 22);
-            _lvQueue.Size = new Size(362, 390);
-            _lvQueue.View = View.Details;
-            _lvQueue.FullRowSelect = true;
-            _lvQueue.HideSelection = false;
+            _lvQueue = new UiList();
+            // v3.3：列表自绘整张圆角卡片（CardEdge）：表头灰块与卡片圆角描边一体，四周无缝隙
+            _lvQueue.CardEdge = true;
+            _lvQueue.Location = new Point(0, 12);
+            _lvQueue.Size = new Size(382, 470);
             _lvQueue.MultiSelect = false;
-            _lvQueue.ShowItemToolTips = true;
-            _lvQueue.Columns.Add("#", 44);
-            _lvQueue.Columns.Add("源文件", 122);
-            _lvQueue.Columns.Add("参数摘要", 120);
-            _lvQueue.Columns.Add("状态", 70);
-            _lvQueue.MouseDown += delegate(object s, MouseEventArgs e)
+            _lvQueue.ColumnWidthChanged += delegate
             {
-                if (e.Button == MouseButtons.Right)
-                {
-                    ListViewHitTestInfo hit = _lvQueue.HitTest(e.Location);
-                    if (hit.Item != null) hit.Item.Selected = true;
-                }
+                if (!_uiLoading && _lvQueue.IsHandleCreated) _queueColsCustomized = true;
             };
+            _lvQueue.Columns.Add("#", 34);
+            _lvQueue.Columns.Add("源文件", 106);
+            _lvQueue.Columns.Add("参数摘要", 124);
+            _lvQueue.Columns.Add("状态", 92, true);
+            _lvQueue.SelectedIndexChanged += delegate { };
+
             var menu = new ContextMenuStrip();
             var miEdit = new ToolStripMenuItem("编辑");
             var miUp = new ToolStripMenuItem("上移");
@@ -1495,10 +1620,12 @@ namespace FixVideoTimeLine
             _lvQueue.DragDrop += delegate(object s, DragEventArgs e) { OnQueueDrop(e); };
             g.Controls.Add(_lvQueue);
 
-            // 队列底部一行三个等宽等间距按钮（与列表左/右留白对称、纵向居中）
-            _btnSaveQueue = MakeQueueButton("保存队列", 19, g);
-            _btnLoadQueue = MakeQueueButton("读取队列", 137, g);
-            _btnClearQueue = MakeQueueButton("清除队列", 255, g);
+            // 队列底部一行四个等宽等间距按钮：加入 / 保存 / 读取 / 清除（v3.2：加入队列移入队列卡片，文案精简）
+            _btnAddQueue = MakeQueueButton("加入", 4, g);
+            _btnSaveQueue = MakeQueueButton("保存", 98, g);
+            _btnLoadQueue = MakeQueueButton("读取", 192, g);
+            _btnClearQueue = MakeQueueButton("清除", 286, g);
+            _btnAddQueue.Click += delegate { OnAddToQueue(); };
             _btnSaveQueue.Click += delegate { OnSaveQueue(); };
             _btnLoadQueue.Click += delegate { OnLoadQueue(); };
             _btnClearQueue.Click += delegate { OnClearQueue(); };
@@ -1509,22 +1636,54 @@ namespace FixVideoTimeLine
         {
             var b = new Button();
             b.Text = text;
-            b.Location = new Point(x, 420);
-            b.Size = new Size(108, 30);
+            b.Location = new Point(x, 447);
+            b.Size = new Size(88, 30);
             b.TextAlign = ContentAlignment.MiddleCenter;
             parent.Controls.Add(b);
+            b.BringToFront();   // 列表（CardEdge 整卡绘制）先加入，按钮必须在顶层否则被卡片盖住
             return b;
         }
 
-        /// <summary>队列按钮按当前状态启用/禁用：执行中或导入中不允许读取/清除。</summary>
+        /// <summary>队列按钮按当前状态启用/禁用：加入需已选择源文件；保存需队列非空；执行中或导入中不允许读取/清除。</summary>
         private void UpdateQueueButtons()
         {
             bool busy = _running || _preparing || _editing || _busyIo;
-            if (_btnSaveQueue != null) _btnSaveQueue.Enabled = !_preparing && !_busyIo;
+            if (_btnAddQueue != null) _btnAddQueue.Enabled = !_running && !_preparing && !_editing && _pendingFiles.Count > 0;
+            if (_btnSaveQueue != null) _btnSaveQueue.Enabled = !_preparing && !_busyIo && _queue.Count > 0;
+            if (_btnLoadQueue != null) _btnLoadQueue.Enabled = !busy;
+            if (_btnClearQueue != null) _btnClearQueue.Enabled = !busy && _queue.Count > 0;
             if (_btnLoadQueue != null) _btnLoadQueue.Enabled = !busy;
             if (_btnClearQueue != null) _btnClearQueue.Enabled = !busy && _queue.Count > 0;
             // 正在编辑队列任务时不允许开始编码（须先保存或取消编辑）
             if (_btnStart != null) _btnStart.Enabled = !_running && !_preparing && !_editing;
+            RefreshOpenOutButton();
+        }
+
+        /// <summary>打开输出文件夹：队列至少有一个已完成任务才可用，打开最近完成任务的输出文件夹。</summary>
+        private void RefreshOpenOutButton()
+        {
+            if (_btnOpenOut == null) return;
+            string dir = null;
+            for (int i = _queue.Count - 1; i >= 0; i--)
+            {
+                if (_queue[i].State == QueueItemState.Done)
+                {
+                    EncodeTask t = _queue[i].Task;
+                    if (t != null && !string.IsNullOrEmpty(t.EffectiveTargetPath))
+                    {
+                        try { dir = Path.GetDirectoryName(t.EffectiveTargetPath); } catch { dir = null; }
+                    }
+                    break;
+                }
+            }
+            _lastDoneDir = string.IsNullOrEmpty(dir) || !Directory.Exists(dir) ? null : dir;
+            _btnOpenOut.Enabled = _lastDoneDir != null;
+        }
+
+        private void OnOpenOutFolder()
+        {
+            if (string.IsNullOrEmpty(_lastDoneDir) || !Directory.Exists(_lastDoneDir)) return;
+            try { System.Diagnostics.Process.Start("explorer.exe", "\"" + _lastDoneDir + "\""); } catch { }
         }
 
         private void BuildWorkPanel()
@@ -1532,36 +1691,44 @@ namespace FixVideoTimeLine
             int w = ClientSize.Width - 16;
             int top = 538;
             int h = ClientSize.Height - top - 8;
-            var g = MakeGroup("工作展示区", 8, top, w, h, this);
+            var g = MakeGroup("", 8, top, w, h, this);
             g.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
 
-            _pgTotal = new ProgressBar();
-            _pgTotal.Location = new Point(14, 24);
+            _pgTotal = new UiProgressBar();
+            _pgTotal.Location = new Point(14, 10);
             _pgTotal.Size = new Size(w - 28, 26);
             _pgTotal.Minimum = 0;
             _pgTotal.Maximum = 100;
+            _pgTotal.TextFont = this.Font;
             _pgTotal.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             g.Controls.Add(_pgTotal);
-            // 进度条统一风格：文字绘制在条形内部
-            _pgTotalSkin = new ProgressBarSkin(_pgTotal, _monoFont);
-            _pgTotalSkin.SetText("总进度：0%", null);
+            _pgTotal.SetText("总进度：0%", null);
 
             _lblSlots = new Label();
-            _lblSlots.Location = new Point(14, 54);
-            _lblSlots.Size = new Size(360, h - 54 - 14);
+            _lblSlots.Location = new Point(14, 46);
+            _lblSlots.Size = new Size(360, h - 46 - 14);
             _lblSlots.Font = _monoFont;
             _lblSlots.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left;
             g.Controls.Add(_lblSlots);
 
+            // 日志区：无边框 RichTextBox 放进自绘圆角浅边框面板（去掉 FixedSingle 的 3D 灰边）
+            _logBox = new Panel();
+            _logBox.Location = new Point(386, 46);
+            _logBox.Size = new Size(w - 386 - 14, h - 46 - 14);
+            _logBox.BackColor = Color.White;
+            _logBox.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+            g.Controls.Add(_logBox);
+            UiTheme.MakeInputBox(_logBox);
+
             _txtLog = new RichTextBox();
-            _txtLog.Location = new Point(386, 54);
-            _txtLog.Size = new Size(w - 386 - 14, h - 54 - 14);
+            _txtLog.Location = new Point(1, 1);
+            _txtLog.Size = new Size(_logBox.Width - 2, _logBox.Height - 2);
             _txtLog.ReadOnly = true;
             _txtLog.BackColor = Color.White;
-            _txtLog.BorderStyle = BorderStyle.FixedSingle;
+            _txtLog.BorderStyle = BorderStyle.None;
             _txtLog.WordWrap = false;
             _txtLog.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
-            g.Controls.Add(_txtLog);
+            _logBox.Controls.Add(_txtLog);
 
             // 每秒刷新槽位倒计时（即使 FFmpeg 进度回调稀疏，剩余时间也持续递减）
             _slotTimer = new System.Windows.Forms.Timer();
@@ -1579,19 +1746,12 @@ namespace FixVideoTimeLine
         {
             int w = ClientSize.Width - 16;
             var bar = new Panel();
-            bar.Location = new Point(8, 484);
+            bar.Location = new Point(8, 488);
             bar.Size = new Size(w, 48);
-            bar.BorderStyle = BorderStyle.FixedSingle;
+            bar.BorderStyle = BorderStyle.None;
             bar.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             Controls.Add(bar);
             _actionBar = bar;
-
-            _btnAddQueue = new Button();
-            _btnAddQueue.Text = "加入队列";
-            _btnAddQueue.Font = _boldFont;
-            _btnAddQueue.Size = new Size(120, 34);
-            _btnAddQueue.Click += delegate { OnAddToQueue(); };
-            bar.Controls.Add(_btnAddQueue);
 
             _lblConc = new Label();
             _lblConc.Text = "并发数：";
@@ -1599,9 +1759,9 @@ namespace FixVideoTimeLine
             _lblConc.TextAlign = ContentAlignment.MiddleLeft;
             bar.Controls.Add(_lblConc);
 
-            _cmbConcurrency = new ComboBox();
+            _cmbConcurrency = new UiCombo();
             _cmbConcurrency.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbConcurrency.Size = new Size(60, 28);
+            _cmbConcurrency.Size = new Size(64, 28);
             _cmbConcurrency.Items.Add("1");
             _cmbConcurrency.Items.Add("2");
             _cmbConcurrency.Items.Add("3");
@@ -1623,6 +1783,13 @@ namespace FixVideoTimeLine
             _btnStop.Enabled = false;
             _btnStop.Click += delegate { OnStopQueue(); };
             bar.Controls.Add(_btnStop);
+
+            _btnOpenOut = new Button();
+            _btnOpenOut.Text = "打开输出文件夹";
+            _btnOpenOut.Size = new Size(128, 32);
+            _btnOpenOut.Enabled = false;
+            _btnOpenOut.Click += delegate { OnOpenOutFolder(); };
+            bar.Controls.Add(_btnOpenOut);
 
             _btnSaveEdit = new Button();
             _btnSaveEdit.Text = "保存修改";
@@ -1646,48 +1813,50 @@ namespace FixVideoTimeLine
             bar.Controls.Add(_lblBanner);
 
             bar.Resize += delegate { LayoutActionBar(); };
+            UiTheme.MakeCard(bar);
             LayoutActionBar();
         }
 
         /// <summary>操作条重排：按钮组整体靠右集中（从右往左），提示横幅占左侧剩余宽度。</summary>
         private void LayoutActionBar()
         {
-            if (_actionBar == null || _btnAddQueue == null) return;
-            int right = _actionBar.ClientSize.Width - DpiScaling.S(_actionBar, 8);
-            int gap = DpiScaling.S(_actionBar, 8);
+            if (_actionBar == null || _btnStart == null) return;
+            int right = _actionBar.ClientSize.Width - UiDpi.S(_actionBar, 8);
+            int gap = UiDpi.S(_actionBar, 8);
             int x = right;
             if (_btnCancelEdit.Visible)
             {
                 x -= _btnCancelEdit.Width;
-                _btnCancelEdit.Location = new Point(x, DpiScaling.S(_actionBar, 7));
+                _btnCancelEdit.Location = new Point(x, UiDpi.S(_actionBar, 7));
                 x -= gap;
             }
             if (_btnSaveEdit.Visible)
             {
                 x -= _btnSaveEdit.Width;
-                _btnSaveEdit.Location = new Point(x, DpiScaling.S(_actionBar, 7));
+                _btnSaveEdit.Location = new Point(x, UiDpi.S(_actionBar, 7));
                 x -= gap;
             }
-            // 右侧按钮组：停止编码 ← 开始编码 ← 并发数 ← 加入队列
+            // 右侧按钮组：打开输出文件夹 ← 停止编码 ← 开始编码 ← 并发数
+            x -= _btnOpenOut.Width;
+            _btnOpenOut.Location = new Point(x, UiDpi.S(_actionBar, 7));
+            x -= gap;
             x -= _btnStop.Width;
-            _btnStop.Location = new Point(x, DpiScaling.S(_actionBar, 6));
+            _btnStop.Location = new Point(x, UiDpi.S(_actionBar, 6));
             x -= gap;
             x -= _btnStart.Width;
-            _btnStart.Location = new Point(x, DpiScaling.S(_actionBar, 6));
-            x -= DpiScaling.S(_actionBar, 14);
+            _btnStart.Location = new Point(x, UiDpi.S(_actionBar, 6));
+            x -= UiDpi.S(_actionBar, 14);
             x -= _cmbConcurrency.Width;
-            _cmbConcurrency.Location = new Point(x, DpiScaling.S(_actionBar, 10));
-            x -= DpiScaling.S(_actionBar, 4);
+            _cmbConcurrency.Location = new Point(x, UiDpi.S(_actionBar, 10));
+            x -= UiDpi.S(_actionBar, 4);
             x -= _lblConc.Width;
-            _lblConc.Location = new Point(x, DpiScaling.S(_actionBar, 9));
-            x -= DpiScaling.S(_actionBar, 10);
-            x -= _btnAddQueue.Width;
-            _btnAddQueue.Location = new Point(x, DpiScaling.S(_actionBar, 6));
-            int bannerX = DpiScaling.S(_actionBar, 10);
-            int bannerW = x - DpiScaling.S(_actionBar, 10) - bannerX;
-            if (bannerW < DpiScaling.S(_actionBar, 60)) bannerW = DpiScaling.S(_actionBar, 60);
-            _lblBanner.Location = new Point(bannerX, DpiScaling.S(_actionBar, 6));
-            _lblBanner.Size = new Size(bannerW, DpiScaling.S(_actionBar, 34));
+            _lblConc.Location = new Point(x, UiDpi.S(_actionBar, 9));
+            x -= UiDpi.S(_actionBar, 10);
+            int bannerX = UiDpi.S(_actionBar, 10);
+            int bannerW = x - UiDpi.S(_actionBar, 10) - bannerX;
+            if (bannerW < UiDpi.S(_actionBar, 60)) bannerW = UiDpi.S(_actionBar, 60);
+            _lblBanner.Location = new Point(bannerX, UiDpi.S(_actionBar, 6));
+            _lblBanner.Size = new Size(bannerW, UiDpi.S(_actionBar, 34));
         }
 
         // ---------- 表头尺寸自适应（保证任何 DPI 下各列表表头文字都完整显示） ----------
@@ -1697,22 +1866,58 @@ namespace FixVideoTimeLine
             return TextRenderer.MeasureText(text ?? "", font).Width;
         }
 
-        /// <summary>按当前字体实测表头文字高度设置表头行高，并按实测宽度分配各列。</summary>
+        /// <summary>按当前字体实测表头文字高度设置表头行高，并按实测宽度分配各列（用户拖过列宽后只调表头行高，不再覆盖列宽）。</summary>
         private void LayoutTableHeaders()
+        {
+            bool prev = _uiLoading;
+            _uiLoading = true;
+            try
+            {
+                LayoutTableHeadersCore();
+            }
+            finally { _uiLoading = prev; }
+        }
+
+        /// <summary>表格竖向滚动条可见时返回其宽度，否则返回 0（用于列宽铺满判定）。</summary>
+        private static int GridVScrollWidth(DataGridView g)
+        {
+            if (g == null) return 0;
+            for (int i = 0; i < g.Controls.Count; i++)
+            {
+                VScrollBar vs = g.Controls[i] as VScrollBar;
+                if (vs != null && vs.Visible) return vs.Width;
+            }
+            return 0;
+        }
+
+        /// <summary>行数变化后延迟重排表头/列宽（等滚动条状态稳定后再计算，避免多出横向滚动条或右侧留白）。</summary>
+        private void ScheduleTableLayout()
+        {
+            if (IsDisposed || Disposing) return;
+            try
+            {
+                if (IsHandleCreated)
+                    BeginInvoke((MethodInvoker)delegate { if (!IsDisposed && !Disposing) LayoutTableHeaders(); });
+                else LayoutTableHeaders();
+            }
+            catch { }
+        }
+
+        private void LayoutTableHeadersCore()
         {
             FitGridHeader(_dgvAudio);
             FitGridHeader(_dgvSoft);
-            if (_dgvAudio != null && _dgvAudio.Columns.Count >= 7)
+            if (_dgvAudio != null && _dgvAudio.Columns.Count >= 7 && !_audioColsCustomized)
             {
                 Font hf = _dgvAudio.ColumnHeadersDefaultCellStyle.Font ?? _dgvAudio.Font;
-                int avail = _dgvAudio.ClientSize.Width - DpiScaling.S(_dgvAudio, 2) - SystemInformation.VerticalScrollBarWidth;
-                int w0 = Math.Max(DpiScaling.S(_dgvAudio, 52), HeaderTextWidth(hf, _dgvAudio.Columns[0].HeaderText) + DpiScaling.S(_dgvAudio, 18));
-                int w2 = Math.Max(DpiScaling.S(_dgvAudio, 84), HeaderTextWidth(hf, _dgvAudio.Columns[2].HeaderText) + DpiScaling.S(_dgvAudio, 24));
-                int w3 = Math.Max(DpiScaling.S(_dgvAudio, 92), HeaderTextWidth(hf, _dgvAudio.Columns[3].HeaderText) + DpiScaling.S(_dgvAudio, 18));
-                int w4 = Math.Max(DpiScaling.S(_dgvAudio, 96), HeaderTextWidth(hf, _dgvAudio.Columns[4].HeaderText) + DpiScaling.S(_dgvAudio, 18));
-                int w5 = Math.Max(DpiScaling.S(_dgvAudio, 150), HeaderTextWidth(hf, _dgvAudio.Columns[5].HeaderText) + DpiScaling.S(_dgvAudio, 18));
+                int avail = _dgvAudio.ClientSize.Width - UiDpi.S(_dgvAudio, 2) - GridVScrollWidth(_dgvAudio);
+                int w0 = Math.Max(UiDpi.S(_dgvAudio, 52), HeaderTextWidth(hf, _dgvAudio.Columns[0].HeaderText) + UiDpi.S(_dgvAudio, 18));
+                int w2 = Math.Max(UiDpi.S(_dgvAudio, 84), HeaderTextWidth(hf, _dgvAudio.Columns[2].HeaderText) + UiDpi.S(_dgvAudio, 24));
+                int w3 = Math.Max(UiDpi.S(_dgvAudio, 92), HeaderTextWidth(hf, _dgvAudio.Columns[3].HeaderText) + UiDpi.S(_dgvAudio, 18));
+                int w4 = Math.Max(UiDpi.S(_dgvAudio, 96), HeaderTextWidth(hf, _dgvAudio.Columns[4].HeaderText) + UiDpi.S(_dgvAudio, 18));
+                int w5 = Math.Max(UiDpi.S(_dgvAudio, 150), HeaderTextWidth(hf, _dgvAudio.Columns[5].HeaderText) + UiDpi.S(_dgvAudio, 18));
                 int remain = avail - (w0 + w2 + w3 + w4 + w5);
-                if (remain < DpiScaling.S(_dgvAudio, 200)) remain = DpiScaling.S(_dgvAudio, 200);
+                if (remain < UiDpi.S(_dgvAudio, 200)) remain = UiDpi.S(_dgvAudio, 200);
                 int w1 = (int)Math.Round(remain * 0.62);
                 int w6 = remain - w1;
                 _dgvAudio.Columns[0].Width = w0;
@@ -1723,15 +1928,15 @@ namespace FixVideoTimeLine
                 _dgvAudio.Columns[5].Width = w5;
                 _dgvAudio.Columns[6].Width = w6;
             }
-            if (_dgvSoft != null && _dgvSoft.Columns.Count >= 5)
+            if (_dgvSoft != null && _dgvSoft.Columns.Count >= 5 && !_softColsCustomized)
             {
                 Font hf = _dgvSoft.ColumnHeadersDefaultCellStyle.Font ?? _dgvSoft.Font;
-                int avail = _dgvSoft.ClientSize.Width - DpiScaling.S(_dgvSoft, 2) - SystemInformation.VerticalScrollBarWidth;
-                int w0 = Math.Max(DpiScaling.S(_dgvSoft, 56), HeaderTextWidth(hf, _dgvSoft.Columns[0].HeaderText) + DpiScaling.S(_dgvSoft, 26));
-                int w2 = Math.Max(DpiScaling.S(_dgvSoft, 78), HeaderTextWidth(hf, _dgvSoft.Columns[2].HeaderText) + DpiScaling.S(_dgvSoft, 26));
-                int w3 = Math.Max(DpiScaling.S(_dgvSoft, 144), HeaderTextWidth(hf, _dgvSoft.Columns[3].HeaderText) + DpiScaling.S(_dgvSoft, 26));
+                int avail = _dgvSoft.ClientSize.Width - UiDpi.S(_dgvSoft, 2) - GridVScrollWidth(_dgvSoft);
+                int w0 = Math.Max(UiDpi.S(_dgvSoft, 56), HeaderTextWidth(hf, _dgvSoft.Columns[0].HeaderText) + UiDpi.S(_dgvSoft, 26));
+                int w2 = Math.Max(UiDpi.S(_dgvSoft, 78), HeaderTextWidth(hf, _dgvSoft.Columns[2].HeaderText) + UiDpi.S(_dgvSoft, 26));
+                int w3 = Math.Max(UiDpi.S(_dgvSoft, 144), HeaderTextWidth(hf, _dgvSoft.Columns[3].HeaderText) + UiDpi.S(_dgvSoft, 26));
                 int remain = avail - (w0 + w2 + w3);
-                if (remain < DpiScaling.S(_dgvSoft, 180)) remain = DpiScaling.S(_dgvSoft, 180);
+                if (remain < UiDpi.S(_dgvSoft, 180)) remain = UiDpi.S(_dgvSoft, 180);
                 int w1 = (int)Math.Round(remain * 0.55);
                 int w4 = remain - w1;
                 _dgvSoft.Columns[0].Width = w0;
@@ -1747,30 +1952,33 @@ namespace FixVideoTimeLine
         {
             if (g == null) return;
             Font hf = g.ColumnHeadersDefaultCellStyle.Font ?? g.Font;
-            int h = TextRenderer.MeasureText("测试Ag", hf).Height + DpiScaling.S(g, 14);
+            int h = TextRenderer.MeasureText("测试Ag", hf).Height + UiDpi.S(g, 14);
             g.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
-            g.ColumnHeadersHeight = Math.Max(DpiScaling.S(g, 30), h);
+            g.ColumnHeadersHeight = Math.Max(UiDpi.S(g, 32), h);
             g.ColumnHeadersDefaultCellStyle.WrapMode = DataGridViewTriState.False;
         }
 
         private void LayoutQueueColumns()
         {
             if (_lvQueue == null || _lvQueue.Columns.Count < 4) return;
+            if (_queueColsCustomized) return;
             Font f = _lvQueue.Font;
-            int avail = _lvQueue.ClientSize.Width - DpiScaling.S(_lvQueue, 4) - SystemInformation.VerticalScrollBarWidth;
-            int w0 = Math.Max(DpiScaling.S(_lvQueue, 40), HeaderTextWidth(f, _lvQueue.Columns[0].Text) + DpiScaling.S(_lvQueue, 22));
+            int avail = _lvQueue.ClientSize.Width / Math.Max(1, _lvQueue.DeviceDpi) * 96 - 6;
+            int w0 = Math.Max(36, HeaderTextWidth(f, _lvQueue.Columns[0].Text) + 22);
             // 状态列要能放下「完成 +100.0%」这类带体积变化的结果
-            int w3 = Math.Max(DpiScaling.S(_lvQueue, 104), Math.Max(
-                HeaderTextWidth(f, _lvQueue.Columns[3].Text) + DpiScaling.S(_lvQueue, 22),
-                Math.Max(HeaderTextWidth(f, "完成 +100.0%"), HeaderTextWidth(f, "编码中 100%")) + DpiScaling.S(_lvQueue, 20)));
+            int w3 = Math.Max(104, Math.Max(
+                HeaderTextWidth(f, _lvQueue.Columns[3].Text) + 22,
+                Math.Max(HeaderTextWidth(f, "完成 +100.0%"), HeaderTextWidth(f, "编码中 100%")) + 20));
+            int w2min = HeaderTextWidth(f, _lvQueue.Columns[2].Text) + 30;
             int rest = avail - w0 - w3;
-            if (rest < DpiScaling.S(_lvQueue, 160)) rest = DpiScaling.S(_lvQueue, 160);
-            int w1 = (int)Math.Round(rest * 0.52);
-            int w2 = rest - w1;
+            if (rest < w2min + 70) rest = w2min + 70;
+            int w2 = Math.Max(w2min, (int)Math.Round(rest * 0.44));
+            int w1 = rest - w2;
             _lvQueue.Columns[0].Width = w0;
             _lvQueue.Columns[1].Width = w1;
             _lvQueue.Columns[2].Width = w2;
             _lvQueue.Columns[3].Width = w3;
+            _lvQueue.Invalidate();
         }
 
         // ======================= 整窗拖放 =======================
@@ -2157,11 +2365,11 @@ namespace FixVideoTimeLine
 
             var th = new Thread(delegate()
             {
-                // 能力探测在启动页已跑过并写入磁盘/内存缓存，这里命中缓存即可
+                // 能力由启动页每天探测一次并写入程序目录 hardware_capability.xml；这里只读，不再现场探测
                 GpuCapability cap = null;
-                try { cap = GpuCapabilityProbe.Get(ff); } catch { }
+                try { cap = GpuCapabilityProbe.GetCached(ff); } catch { }
                 HardwareProbe hp;
-                try { hp = EncodeEngine.ProbeHardware(ff); }
+                try { hp = GpuCapabilityProbe.HardwareFor(cap); }
                 catch { hp = new HardwareProbe(); }
                 Ui(delegate { OnHardwareProbeDone(gen, ff, hp, cap); });
             });
@@ -2318,6 +2526,8 @@ namespace FixVideoTimeLine
                     : (s.BitDepthMode == BitDepthKind.Ten ? 2 : 0);
                 _cmbContainer.SelectedIndex = s.Container == EncodeContainer.Mkv ? 1 : 0;
                 _cmbRotation.SelectedIndex = RotationToIndex(s.RotationMode);
+                _chkFlipH.Checked = s.FlipHorizontal;
+                _chkFlipV.Checked = s.FlipVertical;
 
                 int resIdx = 0;
                 if (s.ResolutionMode == "1080p") resIdx = 1;
@@ -2330,6 +2540,7 @@ namespace FixVideoTimeLine
                 bool customRes = resIdx == 4;
                 _txtWidth.Enabled = customRes;
                 _txtHeight.Enabled = customRes;
+                UpdateResolutionDisplay();
 
                 int fpsIdx = 0;
                 if (s.Fps > 0)
@@ -2632,8 +2843,8 @@ namespace FixVideoTimeLine
             // 编码格式
             s.VideoCodec = _cmbCodec.SelectedIndex == 2 ? VideoCodecKind.Copy
                 : (_cmbCodec.SelectedIndex == 1 ? VideoCodecKind.H265 : VideoCodecKind.H264);
-            // 旋转必须重编码：与裁切一致，选 copy 时自动改为 H.265
-            ForceH265ForRotationIfNeeded(s);
+            // 旋转/翻转必须重编码：与裁切一致，选 copy 时自动改为 H.265
+            ForceH265ForVideoTransformIfNeeded(s);
             s.UseHardware = _cmbHwMode.SelectedIndex == 1;
 
             // 硬件列表按新格式重建，并记录选择
@@ -2664,6 +2875,7 @@ namespace FixVideoTimeLine
                 if (int.TryParse(_txtHeight.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out h) && h > 0)
                     s.CustomHeight = h;
             }
+            UpdateResolutionDisplay();
 
             // 帧率
             int fi = _cmbFps.SelectedIndex;
@@ -2726,16 +2938,20 @@ namespace FixVideoTimeLine
             return RotationKind.None;
         }
 
-        /// <summary>视频旋转需要重编码：copy 时自动改为 H.265 并同步下拉，与裁切一致。</summary>
-        private void ForceH265ForRotationIfNeeded(EncodeSettings s)
+        /// <summary>旋转/翻转需要重编码：copy 时自动改为 H.265 并同步下拉，与裁切一致。</summary>
+        private void ForceH265ForVideoTransformIfNeeded(EncodeSettings s)
         {
-            if (s == null || s.RotationMode == RotationKind.None || s.VideoCodec != VideoCodecKind.Copy) return;
+            if (s == null || s.VideoCodec != VideoCodecKind.Copy) return;
+            bool rot = s.RotationMode != RotationKind.None;
+            bool flip = s.FlipHorizontal || s.FlipVertical;
+            if (!rot && !flip) return;
             s.VideoCodec = VideoCodecKind.H265;
             bool prev = _uiLoading;
             _uiLoading = true;
             try { _cmbCodec.SelectedIndex = 1; }
             finally { _uiLoading = prev; }
-            AppendLogLine(Color.FromArgb(0xB0, 0x50, 0x00), "已启用视频旋转，视频编码由复制改为 H.265 重编码");
+            string what = rot && flip ? "视频旋转/翻转" : (rot ? "视频旋转" : "视频翻转");
+            AppendLogLine(Color.FromArgb(0xB0, 0x50, 0x00), "已启用" + what + "，视频编码由复制改为 H.265 重编码");
         }
 
         private void OnRotationChanged()
@@ -2744,11 +2960,61 @@ namespace FixVideoTimeLine
             EncodeSettings s = ActiveSettingsForVideo();
             if (s == null) return;
             s.RotationMode = RotationFromIndex(_cmbRotation.SelectedIndex);
-            ForceH265ForRotationIfNeeded(s);
+            ForceH265ForVideoTransformIfNeeded(s);
+            UpdateResolutionDisplay();
             s.Sanitize();
             RefreshCopyModeUi();
             AfterActiveSettingsChanged(true);
             RefreshCopyModeUi();
+        }
+
+        private void OnFlipChanged()
+        {
+            if (_uiLoading) return;
+            EncodeSettings s = ActiveSettingsForVideo();
+            if (s == null) return;
+            s.FlipHorizontal = _chkFlipH.Checked;
+            s.FlipVertical = _chkFlipV.Checked;
+            ForceH265ForVideoTransformIfNeeded(s);
+            s.Sanitize();
+            RefreshCopyModeUi();
+            AfterActiveSettingsChanged(true);
+            RefreshCopyModeUi();
+        }
+
+        /// <summary>分辨率预设（1080p/720p/480p）与「原始分辨率」下，按源分辨率换算宽/高显示到输入框（自定义模式保留用户输入；无源时按 16:9 标准值显示）。</summary>
+        private void UpdateResolutionDisplay()
+        {
+            if (_txtWidth == null || _txtHeight == null || _cmbResolution == null) return;
+            int ri = _cmbResolution.SelectedIndex;
+            EncodeTask t = ActiveTask();
+            int srcW = t != null && t.SourceInfo != null ? t.SourceInfo.Width : 0;
+            int srcH = t != null && t.SourceInfo != null ? t.SourceInfo.Height : 0;
+            if (ri == 0)
+            {
+                if (srcW > 0 && srcH > 0)
+                {
+                    _txtWidth.Text = srcW.ToString(CultureInfo.InvariantCulture);
+                    _txtHeight.Text = srcH.ToString(CultureInfo.InvariantCulture);
+                }
+                return;
+            }
+            if (ri < 1 || ri > 3) return;
+            int n = ri == 1 ? 1080 : (ri == 2 ? 720 : 480);
+            // 旋转 90°/270° 交换源宽高（缩放发生在旋转之后，与 EncodePlanner.BuildScaleFilter 一致）
+            int rotIdx = _cmbRotation != null ? _cmbRotation.SelectedIndex : 0;
+            if (rotIdx == 1 || rotIdx == 3) { int tmp = srcW; srcW = srcH; srcH = tmp; }
+            int w, h;
+            if (srcW > 0 && srcH > 0)
+            {
+                if (srcW >= srcH) { h = n; w = (int)Math.Round(srcW * (double)n / srcH); }
+                else { w = n; h = (int)Math.Round(srcH * (double)n / srcW); }
+            }
+            else { w = n * 16 / 9; h = n; }
+            if ((w & 1) != 0) w++;
+            if ((h & 1) != 0) h++;
+            _txtWidth.Text = w.ToString(CultureInfo.InvariantCulture);
+            _txtHeight.Text = h.ToString(CultureInfo.InvariantCulture);
         }
 
         private void OnDimensionEdited(bool widthChanged)
@@ -2943,13 +3209,15 @@ namespace FixVideoTimeLine
 
         private void RefreshVideoDerivedUi(EncodeTask active)
         {
-            // 容器下拉与锁定态、视频旋转下拉
+            // 容器下拉与锁定态、旋转下拉、翻转勾选
             EncodeSettings s = active != null ? active.Settings : _settings;
             _uiLoading = true;
             try
             {
                 _cmbContainer.SelectedIndex = s.Container == EncodeContainer.Mkv ? 1 : 0;
                 _cmbRotation.SelectedIndex = RotationToIndex(s.RotationMode);
+                _chkFlipH.Checked = s.FlipHorizontal;
+                _chkFlipV.Checked = s.FlipVertical;
                 bool locked = false;
                 if (active != null)
                 {
@@ -3044,10 +3312,10 @@ namespace FixVideoTimeLine
                 }
                 if (skippedOut > 0)
                     AppendLogLine(Color.FromArgb(0x66, 0x66, 0x66),
-                        "已忽略位于 encoded 输出目录内的文件：" + skippedOut.ToString(CultureInfo.InvariantCulture) + " 个");
+                        "已忽略位于 encoded 输出文件夹内的文件：" + skippedOut.ToString(CultureInfo.InvariantCulture) + " 个");
                 if (files.Count == 0)
                 {
-                    MessageBox.Show(this, "所选文件均位于 encoded 输出目录内，没有可加入的视频。", AppConfig.EncodeFeatureName);
+                    MessageBox.Show(this, "所选文件均位于 encoded 输出文件夹内，没有可加入的视频。", AppConfig.EncodeFeatureName);
                     return;
                 }
                 StartPreviewProbe(files);
@@ -3156,7 +3424,7 @@ namespace FixVideoTimeLine
             }
             if (skippedOut > 0)
                 AppendLogLine(Color.FromArgb(0x66, 0x66, 0x66),
-                    "已忽略位于 encoded 输出目录内的文件：" + skippedOut.ToString(CultureInfo.InvariantCulture) + " 个");
+                    "已忽略位于 encoded 输出文件夹内的文件：" + skippedOut.ToString(CultureInfo.InvariantCulture) + " 个");
             if (files.Count == 0)
             {
                 _lblPendingInfo.ForeColor = Color.FromArgb(0xC0, 0x30, 0x30);
@@ -3193,6 +3461,7 @@ namespace FixVideoTimeLine
             int seq = ++_ioSeq;
             _pendingFiles.Clear();
             for (int i = 0; i < clean.Count; i++) _pendingFiles.Add(clean[i]);
+            UpdateQueueButtons();   // 待选文件已就绪 → 「加入」可用
             _lblPendingInfo.ForeColor = Color.FromArgb(0x1F, 0x4E, 0x79);
             _lblPendingInfo.Text = clean.Count > 1
                 ? "正在读取媒体信息（1/" + clean.Count.ToString(CultureInfo.InvariantCulture) + "）…"
@@ -3249,7 +3518,7 @@ namespace FixVideoTimeLine
             LoadDraftIntoUi();
             if (autoSubDraft > 0)
                 AppendLogLine(Color.FromArgb(0x1F, 0x6F, 0x3F),
-                    "已自动匹配同目录字幕 " + autoSubDraft.ToString(CultureInfo.InvariantCulture) + " 个（"
+                    "已自动匹配同文件夹字幕 " + autoSubDraft.ToString(CultureInfo.InvariantCulture) + " 个（"
                     + (_draft.Settings.DefaultSubtitleMode == SubtitleMode.Soft ? "MKV 软字幕" : "烧录") + "）");
         }
 
@@ -3282,6 +3551,7 @@ namespace FixVideoTimeLine
             RefreshVideoDerivedUi(null);
             RefreshHwHint();
             LoadCoverUiFromTask(null);
+            UpdateQueueButtons();   // 待选文件已清空 → 「加入」不可用
         }
 
         private void LoadDraftOrEmpty()
@@ -3392,15 +3662,30 @@ namespace FixVideoTimeLine
             RefreshFileNote();
         }
 
-        private void OnResetTarget()
+        /// <summary>浏览指定输出文件的位置与文件名（SaveFileDialog，确认后走 OnTargetEdited 校验与规范化）。</summary>
+        private void OnBrowseTarget()
         {
-            EncodeTask t = ActiveTask();
-            if (t == null) return;
-            t.TargetPathManual = false;
-            t.TargetPath = "";
-            EncodePlanner.NormalizeTask(t);
-            RefreshFileUiFromTask();
-            RefreshFileNote();
+            using (var dlg = new SaveFileDialog())
+            {
+                dlg.Title = "指定输出文件";
+                dlg.OverwritePrompt = false;
+                dlg.CheckFileExists = false;
+                dlg.Filter = "MP4 视频|*.mp4|MKV 视频|*.mkv|所有文件|*.*";
+                string cur = _txtTarget.Text.Trim();
+                try
+                {
+                    if (cur.Length > 0)
+                    {
+                        dlg.FileName = Path.GetFileName(cur);
+                        string d = Path.GetDirectoryName(cur);
+                        if (Directory.Exists(d)) dlg.InitialDirectory = d;
+                    }
+                }
+                catch { }
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                _txtTarget.Text = dlg.FileName;
+                OnTargetEdited();
+            }
         }
 
         private void OnOverwriteChanged()
@@ -3634,7 +3919,7 @@ namespace FixVideoTimeLine
                     "已加入队列：" + newItems.Count.ToString(CultureInfo.InvariantCulture) + " 个视频");
                 if (autoSubCount > 0)
                     AppendLogLine(Color.FromArgb(0x1F, 0x6F, 0x3F),
-                        "已自动匹配同目录字幕 " + autoSubCount.ToString(CultureInfo.InvariantCulture) + " 个");
+                        "已自动匹配同文件夹字幕 " + autoSubCount.ToString(CultureInfo.InvariantCulture) + " 个");
                 if (unifiedCount > 0)
                     AppendLogLine(Color.FromArgb(0x1F, 0x6F, 0x3F),
                         "已按预览设置统一音轨/字幕：" + unifiedCount.ToString(CultureInfo.InvariantCulture) + " 个视频");
@@ -4100,6 +4385,33 @@ namespace FixVideoTimeLine
             return codec == "ass" || codec == "ssa";
         }
 
+        /// <summary>当前烧录对象是否为 SRT 格式（仅 SRT 才显示 SRT 样式参数区）。</summary>
+        private bool ActiveBurnIsSrt()
+        {
+            EncodeTask t = ActiveTask();
+            if (t == null) return true;   // 尚未选择文件/任务：先按 SRT 显示样式区
+            if (t.Settings == null || t.Settings.DefaultSubtitleMode != SubtitleMode.Burn) return false;
+            if (t.BurnSourceKind == SubKind.External)
+            {
+                string ext = "";
+                try { ext = Path.GetExtension(t.BurnExternalPath ?? "").ToLowerInvariant(); } catch { }
+                if (ext.Length == 0) return true;   // 尚未选择字幕文件：先显示样式区，选定后按格式判定
+                if (ext == ".srt") return true;
+                if (ext == ".mks")
+                {
+                    string mc = MksSubtitleCodec(t.BurnExternalPath).ToLowerInvariant();
+                    return mc == "subrip" || mc == "srt";
+                }
+                return false;
+            }
+            string codec = "";
+            if (t.SourceInfo != null && t.BurnEmbeddedIndex >= 0 && t.BurnEmbeddedIndex < t.SourceInfo.Subtitles.Count)
+                codec = t.SourceInfo.Subtitles[t.BurnEmbeddedIndex].Codec ?? "";
+            codec = codec.ToLowerInvariant();
+            if (codec.Length == 0) return true;     // 未选中内嵌轨：先显示样式区
+            return codec == "subrip" || codec == "srt";
+        }
+
         private void RefreshSubModePanels()
         {
             EncodeTask t = ActiveTask();
@@ -4108,15 +4420,19 @@ namespace FixVideoTimeLine
             _grpBurn.Visible = mode == SubtitleMode.Burn;
             _grpSoft.Visible = mode == SubtitleMode.Soft;
             bool ass = mode == SubtitleMode.Burn && ActiveBurnIsAss();
-            if (_pnlSrtStyle != null) _pnlSrtStyle.Visible = !ass;
-            if (_lblAssNote != null) _lblAssNote.Visible = ass;
-            // ASS/SSA 不需要 SRT 样式区，分组收短，避免下方留大片空白
-            _grpBurn.Height = ass ? 196 : 368;
+            // v3.2：SRT 样式参数区仅在字幕格式为 SRT 时显示；其它格式使用文件自带样式
+            bool srt = mode == SubtitleMode.Burn && ActiveBurnIsSrt();
+            if (_pnlSrtStyle != null) _pnlSrtStyle.Visible = srt;
+            if (_lblAssNote != null) _lblAssNote.Visible = mode == SubtitleMode.Burn && !srt;
+            // 非 SRT 不需要 SRT 样式区，分组收短，避免下方留大片空白（按逻辑像素换算，避免高 DPI 下比 SRT 面板还矮而盖掉底边）
+            _grpBurn.Height = _grpBurn.LogicalToDeviceUnits(srt ? 356 : 184);
             if (mode == SubtitleMode.Burn)
             {
-                _lblSubNote.Text = ass
-                    ? "烧录会把字幕画进画面（需要重编码）；当前 ASS/SSA 使用文件自带样式。"
-                    : "烧录会把字幕画进画面（需要重编码）；SRT 使用下方样式参数。";
+                _lblSubNote.Text = srt
+                    ? "烧录会把字幕画进画面（需要重编码）；SRT 使用下方样式参数。"
+                    : (ass
+                        ? "烧录会把字幕画进画面（需要重编码）；当前 ASS/SSA 使用文件自带样式。"
+                        : "烧录会把字幕画进画面（需要重编码）；当前格式不是 SRT，使用文件自带样式。");
                 _lblSubNote.ForeColor = Color.FromArgb(0x55, 0x55, 0x55);
             }
             else if (mode == SubtitleMode.Soft)
@@ -4328,6 +4644,7 @@ namespace FixVideoTimeLine
                 }
             }
             finally { _uiLoading = false; }
+            LoadSoftTrackSettings();
         }
 
         private void LoadSoftGridValues(EncodeTask t)
@@ -4355,6 +4672,44 @@ namespace FixVideoTimeLine
         {
             EncodeTask t = ActiveTask();
             if (t != null) LoadSoftGridValues(t);
+        }
+
+        /// <summary>把字幕列表当前选中轨道的逐轨设置载入设置行（无选中/无任务时禁用）。</summary>
+        private void LoadSoftTrackSettings()
+        {
+            if (_chkSubDefault == null || _txtSubName == null) return;
+            int idx = _dgvSoft.CurrentCell != null ? _dgvSoft.CurrentCell.RowIndex : -1;
+            EncodeTask t = ActiveTask();
+            bool ok = t != null && t.SoftSubtitles != null && idx >= 0 && idx < t.SoftSubtitles.Count;
+            SubtitleTrackPlan sp = ok ? t.SoftSubtitles[idx] : null;
+            bool prev = _uiLoading;
+            _uiLoading = true;
+            try
+            {
+                _chkSubDefault.Enabled = ok;
+                _chkSubForced.Enabled = ok;
+                _txtSubName.Enabled = ok;
+                _txtSubLang.Enabled = ok;
+                _chkSubDefault.Checked = sp != null && sp.DefaultFlag;
+                _chkSubForced.Checked = sp != null && sp.ForcedFlag;
+                _txtSubName.Text = sp != null ? sp.TrackName : "";
+                _txtSubLang.Text = sp != null ? sp.Language : "";
+            }
+            finally { _uiLoading = prev; }
+        }
+
+        /// <summary>把设置行当前值写回选中的字幕轨道。</summary>
+        private void OnSoftTrackSettingChanged()
+        {
+            if (_uiLoading) return;
+            int idx = _dgvSoft.CurrentCell != null ? _dgvSoft.CurrentCell.RowIndex : -1;
+            EncodeTask t = ActiveTask();
+            if (t == null || t.SoftSubtitles == null || idx < 0 || idx >= t.SoftSubtitles.Count) return;
+            SubtitleTrackPlan sp = t.SoftSubtitles[idx];
+            sp.DefaultFlag = _chkSubDefault.Checked;
+            sp.ForcedFlag = _chkSubForced.Checked;
+            sp.TrackName = _txtSubName.Text.Trim();
+            sp.Language = _txtSubLang.Text.Trim().ToLowerInvariant();
         }
 
         private void OnSoftGridChanged()
@@ -4503,7 +4858,7 @@ namespace FixVideoTimeLine
                 f.Controls.Add(cancel);
                 f.AcceptButton = ok;
                 f.CancelButton = cancel;
-                DpiScaling.Apply(f);
+                UiDpi.Apply(f);
                 if (f.ShowDialog(this) != DialogResult.OK) return null;
                 string s = tb.Text.Trim();
                 return s.Length > 0 ? s : null;
@@ -4834,6 +5189,8 @@ namespace FixVideoTimeLine
                     .Append(t.CropY.ToString(CultureInfo.InvariantCulture)).Append(")（按裁切分辨率输出，不缩放）");
             if (t.HasRotation)
                 sb.Append("\r\n旋转：").Append(EncodePlanner.RotationLabel(t.Settings.RotationMode));
+            if (t.HasFlip)
+                sb.Append("\r\n翻转：").Append(EncodePlanner.FlipLabel(t.Settings.FlipHorizontal, t.Settings.FlipVertical));
             if (t.HasCover)
             {
                 string cs = CoverPlanner.Summary(t);
@@ -4896,23 +5253,23 @@ namespace FixVideoTimeLine
         private void RefreshQueueList()
         {
             if (_lvQueue == null) return;
-            LayoutQueueColumns();
-            _lvQueue.BeginUpdate();
-            try
+            bool prevLoading = _uiLoading;
+            _uiLoading = true;
+            try { LayoutQueueColumns(); }
+            finally { _uiLoading = prevLoading; }
+            int sel = _lvQueue.SelectedIndex;
+            _lvQueue.ClearRows();
+            for (int i = 0; i < _queue.Count; i++)
             {
-                _lvQueue.Items.Clear();
-                for (int i = 0; i < _queue.Count; i++)
-                {
-                    QueuedItem q = _queue[i];
-                    var it = new ListViewItem((i + 1).ToString(CultureInfo.InvariantCulture));
-                    it.SubItems.Add(Path.GetFileName(q.Task.SourcePath));
-                    it.SubItems.Add(EncodePlanner.TaskSummaryLine(q.Task));
-                    it.SubItems.Add(q.Status);
-                    it.ToolTipText = BuildQueueTooltip(q, i);
-                    _lvQueue.Items.Add(it);
-                }
+                QueuedItem q = _queue[i];
+                string[] cells = new string[4];
+                cells[0] = (i + 1).ToString(CultureInfo.InvariantCulture);
+                cells[1] = Path.GetFileName(q.Task.SourcePath);
+                cells[2] = EncodePlanner.TaskSummaryLine(q.Task);
+                cells[3] = q.Status;
+                _lvQueue.AddRow(cells, BuildQueueTooltip(q, i));
             }
-            finally { _lvQueue.EndUpdate(); }
+            if (sel >= 0 && sel < _queue.Count) _lvQueue.SetSelected(sel, true);
             UpdateQueueButtons();
         }
 
@@ -4938,6 +5295,7 @@ namespace FixVideoTimeLine
             if (doneSuffix != null) it.DoneSuffix = doneSuffix;
             it.Status = StateStatusText(state, progress, it.DoneSuffix);
             UpdateQueueRowStatus(qi);
+            RefreshOpenOutButton();
         }
 
         private void UpdateQueueRowStatus(int idx)
@@ -4945,18 +5303,16 @@ namespace FixVideoTimeLine
             Ui(delegate
             {
                 if (idx < 0 || idx >= _queue.Count) return;
-                if (idx >= _lvQueue.Items.Count) { RefreshQueueList(); return; }
+                if (idx >= _lvQueue.RowCount) { RefreshQueueList(); return; }
                 string s = _queue[idx].Status;
-                if (_lvQueue.Items[idx].SubItems.Count > 3)
-                    _lvQueue.Items[idx].SubItems[3].Text = s;
-                _lvQueue.Items[idx].ToolTipText = BuildQueueTooltip(_queue[idx], idx);
+                _lvQueue.SetCell(idx, 3, s);
+                _lvQueue.SetTip(idx, BuildQueueTooltip(_queue[idx], idx));
             });
         }
 
         private int SelectedQueueIndex()
         {
-            if (_lvQueue.SelectedIndices.Count == 0) return -1;
-            return _lvQueue.SelectedIndices[0];
+            return _lvQueue.SelectedIndex;
         }
 
         private string EditBannerText()
@@ -5253,7 +5609,7 @@ namespace FixVideoTimeLine
             _queue[idx] = _queue[ni];
             _queue[ni] = tmp;
             RefreshQueueList();
-            if (ni < _lvQueue.Items.Count) _lvQueue.Items[ni].Selected = true;
+            if (ni < _lvQueue.RowCount) _lvQueue.SetSelected(ni, true);
         }
 
         private void OnQueueDelete()
@@ -5435,7 +5791,7 @@ namespace FixVideoTimeLine
             }
             if (paths.Count == 0)
             {
-                AppendLogLine(Color.FromArgb(0xB0, 0x50, 0x00), "拖入内容没有可加入队列的视频（重复/输出目录文件/媒体信息读取失败）。");
+                AppendLogLine(Color.FromArgb(0xB0, 0x50, 0x00), "拖入内容没有可加入队列的视频（重复/输出文件夹内文件/媒体信息读取失败）。");
                 MessageBox.Show(this, "拖入的内容里没有可加入队列的视频。", AppConfig.EncodeFeatureName);
                 return;
             }
@@ -5476,13 +5832,13 @@ namespace FixVideoTimeLine
                     "拖入加入队列：" + newItems.Count.ToString(CultureInfo.InvariantCulture) + " 个视频");
                 if (autoSubDrop > 0)
                     AppendLogLine(Color.FromArgb(0x1F, 0x6F, 0x3F),
-                        "已自动匹配同目录字幕 " + autoSubDrop.ToString(CultureInfo.InvariantCulture) + " 个");
+                        "已自动匹配同文件夹字幕 " + autoSubDrop.ToString(CultureInfo.InvariantCulture) + " 个");
                 if (skippedDup > 0)
                     AppendLogLine(Color.FromArgb(0x66, 0x66, 0x66),
                         "已跳过重复源文件：" + skippedDup.ToString(CultureInfo.InvariantCulture) + " 个");
                 if (skippedOut > 0)
                     AppendLogLine(Color.FromArgb(0x66, 0x66, 0x66),
-                        "已忽略输出目录/非视频文件：" + skippedOut.ToString(CultureInfo.InvariantCulture) + " 个");
+                        "已忽略输出文件夹/非视频文件：" + skippedOut.ToString(CultureInfo.InvariantCulture) + " 个");
                 if (failedProbe > 0)
                     AppendLogLine(Color.FromArgb(0xB0, 0x50, 0x00),
                         "无法读取媒体信息而跳过：" + failedProbe.ToString(CultureInfo.InvariantCulture) + " 个");
@@ -6100,9 +6456,9 @@ namespace FixVideoTimeLine
 
         private void SetOverallCaption(int pct)
         {
-            if (_pgTotalSkin == null) return;
+            if (_pgTotal == null) return;
             int p = Math.Min(100, Math.Max(0, pct));
-            _pgTotalSkin.SetText("总进度：" + p.ToString(CultureInfo.InvariantCulture) + "%", null);
+            _pgTotal.SetText("总进度：" + p.ToString(CultureInfo.InvariantCulture) + "%", null);
         }
 
         private string BuildRunHead(Exception fatal)
@@ -6162,6 +6518,7 @@ namespace FixVideoTimeLine
 
         private void AppendLogLine(Color color, string text)
         {
+            Log.Ui(color, text);
             if (_txtLog == null || _txtLog.IsDisposed) return;
             if (InvokeRequired)
             {
@@ -6229,7 +6586,6 @@ namespace FixVideoTimeLine
                 _formClosing = true;
                 _ioStop = true;
                 if (_slotTimer != null) { _slotTimer.Stop(); _slotTimer.Dispose(); _slotTimer = null; }
-                if (_pgTotalSkin != null) { _pgTotalSkin.Dispose(); _pgTotalSkin = null; }
                 if (_boldFont != null) { _boldFont.Dispose(); _boldFont = null; }
                 if (_monoFont != null) { _monoFont.Dispose(); _monoFont = null; }
             }

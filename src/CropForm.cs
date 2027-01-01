@@ -8,6 +8,8 @@ using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
+using FormNewUI;
+
 namespace FixVideoTimeLine
 {
     /// <summary>视频裁切窗口：画面区域选区设定 + 交接到视频重编码窗口（不直接执行编码）。</summary>
@@ -15,21 +17,22 @@ namespace FixVideoTimeLine
     {
         private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
 
-        private TextBox _txtSource;
+        private UiText _txtSource;
         private Button _btnPickSource;
         private Label _lblMedia;
         private Font _boldFont;
         private ToolTip _tip;
-        private CropSelectBox _picCrop;
+        private UiCropBox _picCrop;
         private PictureBox _picResult;
-        private TrimTrackBar _track;
+        private UiTrackBar _track;
         private Label _lblTime;
         private Label _lblHint;
-        private TextBox _txtX, _txtY, _txtW, _txtH;
-        private ComboBox _cmbAspect;
+        private UiText _txtX, _txtY, _txtW, _txtH;
+        private UiCombo _cmbAspect;
         private Button _btnDetect, _btnReset, _btnHandoff;
         private Label _lblStatus;
         private RichTextBox _txtLog;
+        private Panel _logBox;
 
         private string _sourcePath = "";
         private string _ffmpeg = "";
@@ -52,11 +55,17 @@ namespace FixVideoTimeLine
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
-            ClientSize = new Size(1200, 750);
-            BackColor = Color.FromArgb(0xF7, 0xF7, 0xF7);
+            ClientSize = new Size(1200, 724);
             Font = new Font("Microsoft YaHei UI", 9f);
             InitializeUi();
-            DpiScaling.Apply(this);
+            // 卡片式分组：子控件整体下移让出卡片内标题区（须在 UiDpi 之前，逻辑像素）
+            UiTheme.SkinAllGroupsAsCards(this);
+            UiDpi.Apply(this);
+            // Win11 浅色外观：窗体底色 + 圆角卡片分组 + 圆角按钮/复选单选自绘 + DWM 圆角与 Mica
+            UiTheme.Apply(this);
+            UiTheme.MakePrimary(_btnHandoff);
+            UiTheme.NormalizePanelBacks(this);
+            UiTheme.SkinRecursive(this);
             LayoutRunButtons();
             FormClosing += OnFormClosingHandler;
             Load += delegate { OnFormLoad(); };
@@ -73,9 +82,9 @@ namespace FixVideoTimeLine
             return l;
         }
 
-        private static TextBox MakeText(int x, int y, int w, int h, Control parent)
+        private static UiText MakeText(int x, int y, int w, int h, Control parent)
         {
-            var t = new TextBox();
+            var t = new UiText();
             t.Location = new Point(x, y);
             t.Size = new Size(w, h);
             parent.Controls.Add(t);
@@ -104,32 +113,32 @@ namespace FixVideoTimeLine
 
         private void InitializeUi()
         {
-            var gSrc = MakeGroup("源文件", 8, 8, 1184, 108);
-            MakeLabel("源文件：", 14, 24, 64, 24, gSrc);
-            _txtSource = MakeText(78, 20, 964, 26, gSrc);
+            var gSrc = MakeGroup("", 8, 8, 1184, 104);
+            MakeLabel("源文件：", 14, 15, 64, 26, gSrc).TextAlign = ContentAlignment.MiddleLeft;
+            _txtSource = MakeText(78, 15, 964, 26, gSrc);
             _txtSource.ReadOnly = true;
-            _btnPickSource = MakeButton("选择文件…", 1052, 18, 118, 32, gSrc);
+            _btnPickSource = MakeButton("选择文件…", 1052, 12, 118, 32, gSrc);
             _btnPickSource.Click += delegate { OnPickSource(); };
-            _lblMedia = MakeLabel("尚未选择文件", 14, 48, 1160, 40, gSrc);
+            _lblMedia = MakeLabel("尚未选择文件", 14, 46, 1160, 44, gSrc);
             _lblMedia.ForeColor = Color.FromArgb(0x55, 0x55, 0x55);
             _tip = new ToolTip();
             _tip.AutoPopDelay = 20000;
             _tip.InitialDelay = 300;
             _tip.ShowAlways = true;
 
-            var gCrop = MakeGroup("裁切区域", 8, 120, 1184, 462);
-            _picCrop = new CropSelectBox();
-            _picCrop.Location = new Point(14, 24);
+            var gCrop = MakeGroup("", 8, 116, 1184, 450);
+            _picCrop = new UiCropBox();
+            _picCrop.Location = new Point(14, 6);
             _picCrop.Size = new Size(560, 315);
             _picCrop.BackColor = Color.Black;
             _picCrop.SelectionChanged += delegate { OnSelectionChanged(); };
             gCrop.Controls.Add(_picCrop);
 
             _picResult = new PictureBox();
-            _picResult.Location = new Point(610, 24);
+            _picResult.Location = new Point(610, 6);
             _picResult.Size = new Size(560, 315);
             _picResult.BorderStyle = BorderStyle.None;
-            _picResult.BackColor = Color.FromArgb(0xF0, 0xF0, 0xF0);
+            _picResult.BackColor = Color.FromArgb(0xF7, 0xF7, 0xF7);
             _picResult.SizeMode = PictureBoxSizeMode.Zoom;
             _picResult.Paint += delegate(object s, PaintEventArgs pe)
             {
@@ -137,11 +146,11 @@ namespace FixVideoTimeLine
                     pe.Graphics.DrawRectangle(pen, 0, 0, _picResult.Width - 1, _picResult.Height - 1);
             };
             gCrop.Controls.Add(_picResult);
-            MakeLabel("原画面（拖动框选）", 14, 340, 180, 18, gCrop).ForeColor = Color.FromArgb(0x66, 0x66, 0x66);
-            MakeLabel("裁切结果预览", 610, 340, 180, 18, gCrop).ForeColor = Color.FromArgb(0x66, 0x66, 0x66);
+            MakeLabel("原画面（拖动框选）", 14, 322, 180, 18, gCrop).ForeColor = Color.FromArgb(0x66, 0x66, 0x66);
+            MakeLabel("裁切结果预览", 610, 322, 180, 18, gCrop).ForeColor = Color.FromArgb(0x66, 0x66, 0x66);
 
-            _track = new TrimTrackBar();
-            _track.Location = new Point(14, 362);
+            _track = new UiTrackBar();
+            _track.Location = new Point(14, 344);
             _track.Size = new Size(950, 24);
             _track.Minimum = 0;
             _track.Maximum = 1000;
@@ -157,27 +166,27 @@ namespace FixVideoTimeLine
                 RequestFrame(_sourcePath, _currentTime, ++_frameSeq);
             };
             gCrop.Controls.Add(_track);
-            _lblTime = MakeLabel("00:00:00.000 / 00:00:00.000", 974, 362, 196, 24, gCrop);
+            _lblTime = MakeLabel("00:00:00.000 / 00:00:00.000", 974, 344, 196, 24, gCrop);
             _lblTime.ForeColor = Color.FromArgb(0x22, 0x22, 0x22);
             _lblTime.TextAlign = ContentAlignment.MiddleLeft;
 
-            MakeLabel("X：", 14, 396, 30, 30, gCrop).TextAlign = ContentAlignment.MiddleLeft;
-            _txtX = MakeText(44, 396, 76, 28, gCrop);
-            MakeLabel("Y：", 128, 396, 30, 30, gCrop).TextAlign = ContentAlignment.MiddleLeft;
-            _txtY = MakeText(158, 396, 76, 28, gCrop);
-            MakeLabel("宽：", 242, 396, 30, 30, gCrop).TextAlign = ContentAlignment.MiddleLeft;
-            _txtW = MakeText(272, 396, 76, 28, gCrop);
-            MakeLabel("高：", 356, 396, 30, 30, gCrop).TextAlign = ContentAlignment.MiddleLeft;
-            _txtH = MakeText(386, 396, 76, 28, gCrop);
-            TextBox[] boxes = new TextBox[] { _txtX, _txtY, _txtW, _txtH };
+            MakeLabel("X：", 14, 379, 30, 28, gCrop).TextAlign = ContentAlignment.MiddleLeft;
+            _txtX = MakeText(44, 379, 76, 28, gCrop);
+            MakeLabel("Y：", 128, 379, 30, 28, gCrop).TextAlign = ContentAlignment.MiddleLeft;
+            _txtY = MakeText(158, 379, 76, 28, gCrop);
+            MakeLabel("宽：", 242, 379, 30, 28, gCrop).TextAlign = ContentAlignment.MiddleLeft;
+            _txtW = MakeText(272, 379, 76, 28, gCrop);
+            MakeLabel("高：", 356, 379, 30, 28, gCrop).TextAlign = ContentAlignment.MiddleLeft;
+            _txtH = MakeText(386, 379, 76, 28, gCrop);
+            UiText[] boxes = new UiText[] { _txtX, _txtY, _txtW, _txtH };
             for (int i = 0; i < boxes.Length; i++)
                 boxes[i].Leave += delegate { OnNumberLeave(); };
 
-            MakeLabel("比例：", 472, 396, 40, 30, gCrop).TextAlign = ContentAlignment.MiddleLeft;
-            _cmbAspect = new ComboBox();
+            MakeLabel("比例：", 472, 379, 50, 28, gCrop).TextAlign = ContentAlignment.MiddleLeft;
+            _cmbAspect = new UiCombo();
             _cmbAspect.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbAspect.Location = new Point(512, 396);
-            _cmbAspect.Size = new Size(110, 28);
+            _cmbAspect.Location = new Point(526, 379);
+            _cmbAspect.Size = new Size(UiTheme.ComboWidth, 28);
             _aspectLabels.Add("原画幅");
             _aspectLabels.Add("16:9");
             _aspectLabels.Add("9:16");
@@ -190,32 +199,46 @@ namespace FixVideoTimeLine
             _cmbAspect.SelectedIndexChanged += delegate { OnAspectChanged(); };
             gCrop.Controls.Add(_cmbAspect);
 
-            _btnDetect = MakeButton("自动检测黑边", 632, 396, 136, 30, gCrop);
+            _btnDetect = MakeButton("自动检测黑边", 698, 378, 120, 30, gCrop);
             _btnDetect.Click += delegate { OnDetectBlackBars(); };
-            _btnReset = MakeButton("重置全画面", 778, 396, 110, 30, gCrop);
+            _btnReset = MakeButton("重置全画面", 828, 378, 120, 30, gCrop);
             _btnReset.Click += delegate { OnResetFull(); };
-            _lblHint = MakeLabel("宽高自动取偶、越界钳制；裁切决定输出分辨率（不缩放）。", 14, 432, 1156, 24, gCrop);
+            _lblHint = MakeLabel("宽高自动取偶、越界钳制；裁切决定输出分辨率（不缩放）。", 14, 414, 1156, 24, gCrop);
             _lblHint.ForeColor = Color.FromArgb(0x77, 0x77, 0x77);
             _lblHint.TextAlign = ContentAlignment.MiddleLeft;
 
-            var gRun = MakeGroup("交接", 8, 586, 1184, 156);
+            var gRun = MakeGroup("", 8, 574, 1184, 140);
             // 操作按钮统一风格：按钮靠右集中、主操作加粗（与重编码窗口操作条一致）
             _boldFont = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
-            _btnHandoff = MakeButton("交接并打开重编码窗口", 14, 20, 240, 34, gRun);
+            // 交接按钮独占一行（靠右），日志区移到按钮下方并减少高度
+            _btnHandoff = MakeButton("交接并打开重编码窗口", 902, 6, 240, 34, gRun);
             _btnHandoff.Font = _boldFont;
             _btnHandoff.Click += delegate { HandoffToEncode(); };
             gRun.Resize += delegate { LayoutRunButtons(); };
-            _lblStatus = MakeLabel("请先选择源文件", 14, 24, 900, 28, gRun);
+
+            _logBox = new Panel();
+            _logBox.Location = new Point(14, 48);
+            _logBox.Size = new Size(1156, 84);
+            _logBox.BackColor = Color.White;
+            gRun.Controls.Add(_logBox);
+            UiTheme.MakeInputBox(_logBox);
+
+            _lblStatus = MakeLabel("请先选择源文件", 10, 4, 1136, 18, _logBox);
+            _lblStatus.TextAlign = ContentAlignment.MiddleLeft;
             _lblStatus.ForeColor = Color.FromArgb(0x55, 0x55, 0x55);
+            _lblStatus.BackColor = Color.White;
+            _lblStatus.AutoEllipsis = true;
+
             _txtLog = new RichTextBox();
-            _txtLog.Location = new Point(14, 64);
-            _txtLog.Size = new Size(1156, 80);
+            _txtLog.Location = new Point(2, 22);
+            _txtLog.Size = new Size(_logBox.Width - 4, _logBox.Height - 24);
             _txtLog.ReadOnly = true;
-            _txtLog.BorderStyle = BorderStyle.FixedSingle;
             _txtLog.BackColor = Color.White;
-            _txtLog.Font = new Font("Microsoft YaHei UI", 8.5f);
+            _txtLog.BorderStyle = BorderStyle.None;
+            _txtLog.Font = new Font("Microsoft YaHei UI", 9f);   // 工作日志区字体全程序统一（与重编码页一致）
             _txtLog.ScrollBars = RichTextBoxScrollBars.Vertical;
-            gRun.Controls.Add(_txtLog);
+            _txtLog.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+            _logBox.Controls.Add(_txtLog);
             LayoutRunButtons();
 
             _btnHandoff.Enabled = false;
@@ -223,6 +246,33 @@ namespace FixVideoTimeLine
             _btnReset.Enabled = false;
             _cmbAspect.Enabled = false;
             _track.Enabled = false;
+
+            // 整窗拖拽打开视频文件（与其他窗体一致）：取第一个受支持的扩展名
+            AllowDrop = true;
+            DragEnter += delegate(object s, DragEventArgs e)
+            {
+                if (e.Data != null && e.Data.GetDataPresent(DataFormats.FileDrop))
+                    e.Effect = DragDropEffects.Copy;
+            };
+            DragDrop += delegate(object s, DragEventArgs e)
+            {
+                if (_detecting || e.Data == null) return;
+                var files = e.Data.GetData(DataFormats.FileDrop) as string[];
+                if (files == null || files.Length == 0) return;
+                for (int i = 0; i < files.Length; i++)
+                {
+                    string ext = "";
+                    try { ext = Path.GetExtension(files[i]).ToLowerInvariant(); } catch { }
+                    for (int k = 0; k < AppConfig.VideoExt.Length; k++)
+                    {
+                        if (string.Equals(ext, AppConfig.VideoExt[k], StringComparison.OrdinalIgnoreCase))
+                        {
+                            LoadSource(files[i]);
+                            return;
+                        }
+                    }
+                }
+            };
         }
 
         /// <summary>交接区主按钮靠右（按组内当前客户区宽度右对齐，右端留 14 逻辑像素边距）。</summary>
@@ -237,6 +287,8 @@ namespace FixVideoTimeLine
 
         private void OnFormLoad()
         {
+            Log.Open();
+            Log.Info("===== " + AppConfig.CropFeatureName + " v" + AppConfig.AppVer + " 打开 =====");
             _ffmpeg = FindFfmpeg();
             AppendLogLine(Color.FromArgb(0x55, 0x55, 0x55),
                 string.IsNullOrEmpty(_ffmpeg) ? "未找到 FFmpeg（将在启动页/开始编码时自动下载）" : "FFmpeg：" + _ffmpeg);
@@ -254,6 +306,7 @@ namespace FixVideoTimeLine
 
         private void AppendLogLine(Color c, string text)
         {
+            Log.Ui(c, text);
             if (_txtLog == null || _formClosing) return;
             try
             {
@@ -777,6 +830,7 @@ namespace FixVideoTimeLine
             _frameSeq++;
             _detectSeq++;
             ClearFrame();
+            try { Log.Close(); } catch { }
         }
 
         protected override void Dispose(bool disposing)
@@ -790,230 +844,6 @@ namespace FixVideoTimeLine
                 if (_boldFont != null) { _boldFont.Dispose(); _boldFont = null; }
             }
             base.Dispose(disposing);
-        }
-    }
-
-    /// <summary>原画面选区控件：Zoom 显示源帧、半透明遮罩、裁切框与 8 手柄；鼠标拖拽框选/移动/缩放。</summary>
-    internal class CropSelectBox : Control
-    {
-        private Bitmap _frame;
-        private int _srcW, _srcH;
-        private int _sx, _sy, _sw, _sh;
-        private double _aspect;
-        private bool _dragging;
-        private int _dragMode;   // 0=新框 1=移动 2=缩放
-        private int _dragCorner; // bit0=1 锚点在左, bit1=1 锚点在上（ResizeWithAspect 用）
-        private int _dragEdge;   // 0=角 1=上 2=右 3=下 4=左
-        private int _downX, _downY;
-        private int _startX, _startY, _startW, _startH;
-
-        public event Action SelectionChanged;
-
-        public CropSelectBox()
-        {
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint
-                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-        }
-
-        public Bitmap Frame
-        {
-            get { return _frame; }
-            set { _frame = value; Invalidate(); }
-        }
-
-        public double Aspect { get { return _aspect; } set { _aspect = value; Invalidate(); } }
-        public int SelX { get { return _sx; } }
-        public int SelY { get { return _sy; } }
-        public int SelW { get { return _sw; } }
-        public int SelH { get { return _sh; } }
-
-        public void SetSourceSize(int w, int h) { _srcW = w; _srcH = h; Invalidate(); }
-
-        public void SetSelection(int x, int y, int w, int h)
-        {
-            _sx = x; _sy = y; _sw = w; _sh = h;
-            Invalidate();
-        }
-
-        private Rectangle Disp
-        {
-            get
-            {
-                int iw = _frame != null ? _frame.Width : _srcW;
-                int ih = _frame != null ? _frame.Height : _srcH;
-                return CropPlanner.ImageDisplayRect(iw, ih, Width, Height);
-            }
-        }
-
-        private int[] HandlePoints(Rectangle sel)
-        {
-            int[] p = new int[16];
-            int x1 = sel.X, y1 = sel.Y, x2 = sel.Right, y2 = sel.Bottom;
-            int mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
-            p[0] = x1; p[1] = y1; p[2] = mx; p[3] = y1;
-            p[4] = x2; p[5] = y1; p[6] = x2; p[7] = my;
-            p[8] = x2; p[9] = y2; p[10] = mx; p[11] = y2;
-            p[12] = x1; p[13] = y2; p[14] = x1; p[15] = my;
-            return p;
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            g.Clear(BackColor);
-            Rectangle d = Disp;
-            if (_frame != null) g.DrawImage(_frame, d);
-            if (d.Width <= 0 || d.Height <= 0) return;
-            int iw = _frame != null ? _frame.Width : _srcW;
-            int ih = _frame != null ? _frame.Height : _srcH;
-            int cx, cy, cx2, cy2;
-            CropPlanner.ImageToControl(_sx, _sy, d, iw, ih, out cx, out cy);
-            CropPlanner.ImageToControl(_sx + _sw, _sy + _sh, d, iw, ih, out cx2, out cy2);
-            Rectangle sel = new Rectangle(cx, cy, Math.Max(1, cx2 - cx), Math.Max(1, cy2 - cy));
-            using (var mask = new SolidBrush(Color.FromArgb(140, 0, 0, 0)))
-            {
-                g.FillRectangle(mask, d.X, d.Y, d.Width, Math.Max(0, sel.Top - d.Top));
-                g.FillRectangle(mask, d.X, sel.Bottom, d.Width, Math.Max(0, d.Bottom - sel.Bottom));
-                g.FillRectangle(mask, d.X, sel.Top, Math.Max(0, sel.Left - d.Left), sel.Height);
-                g.FillRectangle(mask, sel.Right, sel.Top, Math.Max(0, d.Right - sel.Right), sel.Height);
-            }
-            using (var pen = new Pen(Color.FromArgb(0x40, 0xC0, 0xFF), DpiScaling.Sf(this, 2.0)))
-                g.DrawRectangle(pen, sel);
-            int[] hp = HandlePoints(sel);
-            int hs = DpiScaling.S(this, 6);
-            int hoff = hs / 2;
-            for (int i = 0; i < hp.Length; i += 2)
-            {
-                using (var fill = new SolidBrush(Color.White))
-                using (var border = new Pen(Color.FromArgb(0x1F, 0x6E, 0x9E)))
-                {
-                    g.FillRectangle(fill, hp[i] - hoff, hp[i + 1] - hoff, hs, hs);
-                    g.DrawRectangle(border, hp[i] - hoff, hp[i + 1] - hoff, hs, hs);
-                }
-            }
-        }
-
-        protected override void OnMouseDown(MouseEventArgs e)
-        {
-            base.OnMouseDown(e);
-            if (e.Button != MouseButtons.Left || _srcW <= 0 || _srcH <= 0) return;
-            Rectangle d = Disp;
-            if (d.Width <= 0 || d.Height <= 0) return;
-            int iw = _frame != null ? _frame.Width : _srcW;
-            int ih = _frame != null ? _frame.Height : _srcH;
-            int cx, cy, cx2, cy2;
-            CropPlanner.ImageToControl(_sx, _sy, d, iw, ih, out cx, out cy);
-            CropPlanner.ImageToControl(_sx + _sw, _sy + _sh, d, iw, ih, out cx2, out cy2);
-            Rectangle sel = new Rectangle(cx, cy, Math.Max(1, cx2 - cx), Math.Max(1, cy2 - cy));
-            int[] hp = HandlePoints(sel);
-            int hit = -1;
-            for (int i = 0; i < hp.Length; i += 2)
-            {
-                if (Math.Abs(e.X - hp[i]) <= DpiScaling.S(this, 7)
-                    && Math.Abs(e.Y - hp[i + 1]) <= DpiScaling.S(this, 7)) { hit = i / 2; break; }
-            }
-            _downX = e.X; _downY = e.Y;
-            _startX = _sx; _startY = _sy; _startW = _sw; _startH = _sh;
-            _dragEdge = 0;
-            if (hit >= 0)
-            {
-                _dragMode = 2;
-                // 角命中 0/2/4/6 对应锚点 0/1/3/2；边中点命中 1/3/5/7 按相邻角锚点处理
-                if (hit == 0) _dragCorner = 0;
-                else if (hit == 1) { _dragCorner = 1; _dragEdge = 1; }
-                else if (hit == 2) _dragCorner = 1;
-                else if (hit == 3) { _dragCorner = 1; _dragEdge = 2; }
-                else if (hit == 4) _dragCorner = 3;
-                else if (hit == 5) { _dragCorner = 2; _dragEdge = 3; }
-                else if (hit == 6) _dragCorner = 2;
-                else if (hit == 7) { _dragCorner = 2; _dragEdge = 4; }
-            }
-            else if (sel.Contains(e.X, e.Y)) _dragMode = 1;
-            else
-            {
-                _dragMode = 0;
-                int ix, iy;
-                CropPlanner.ControlToImage(e.X, e.Y, d, iw, ih, out ix, out iy);
-                _startX = ix; _startY = iy; _startW = 0; _startH = 0;
-                if (_aspect > 0)
-                {
-                    int sx2, sy2, sw2, sh2;
-                    CropPlanner.ConstrainAspect(_srcW, _srcH, _aspect, ix, iy, 2, 2, false,
-                        out sx2, out sy2, out sw2, out sh2);
-                    SetSelection(sx2, sy2, sw2, sh2);
-                }
-                else SetSelection(ix, iy, 2, 2);
-            }
-            _dragging = true;
-            Capture = true;
-        }
-
-        protected override void OnMouseMove(MouseEventArgs e)
-        {
-            base.OnMouseMove(e);
-            if (!_dragging || _srcW <= 0 || _srcH <= 0) return;
-            Rectangle d = Disp;
-            int iw = _frame != null ? _frame.Width : _srcW;
-            int ih = _frame != null ? _frame.Height : _srcH;
-            int mx, my;
-            CropPlanner.ControlToImage(e.X, e.Y, d, iw, ih, out mx, out my);
-            int ox, oy, ow, oh;
-            if (_dragMode == 1)
-            {
-                int dx, dy;
-                CropPlanner.ControlToImage(_downX, _downY, d, iw, ih, out dx, out dy);
-                ox = _startX + (mx - dx); oy = _startY + (my - dy);
-                if (ox < 0) ox = 0; if (oy < 0) oy = 0;
-                if (ox + _startW > _srcW) ox = _srcW - _startW;
-                if (oy + _startH > _srcH) oy = _srcH - _startH;
-                CropPlanner.NormalizeCrop(_srcW, _srcH, ox, oy, _startW, _startH, out ox, out oy, out ow, out oh);
-            }
-            else if (_aspect > 0 && _dragMode == 2 && _dragEdge > 0)
-            {
-                // 锁定比例下拖单条边界：对边固定、另一维以中线对称等比伸缩
-                CropPlanner.ResizeEdgeWithAspect(_srcW, _srcH, _aspect,
-                    _startX, _startY, _startW, _startH, _dragEdge, mx, my, out ox, out oy, out ow, out oh);
-            }
-            else if (_aspect > 0 && _dragMode == 2)
-            {
-                CropPlanner.ResizeWithAspect(_srcW, _srcH, _aspect,
-                    _startX, _startY, _startW, _startH, _dragCorner, mx, my, out ox, out oy, out ow, out oh);
-            }
-            else if (_aspect > 0 && _dragMode == 0)
-            {
-                int corner = (mx >= _startX ? 1 : 0) | (my >= _startY ? 2 : 0);
-                CropPlanner.ResizeWithAspect(_srcW, _srcH, _aspect,
-                    _startX, _startY, 0, 0, corner, mx, my, out ox, out oy, out ow, out oh);
-            }
-            else if (_dragMode == 0 || _dragMode == 2)
-            {
-                if (_dragMode == 2 && _dragEdge > 0)
-                {
-                    int x = _startX, y = _startY, w = _startW, h = _startH;
-                    if (_dragEdge == 1) { y = Math.Min(my, _startY + _startH - 2); h = _startY + _startH - y; }
-                    else if (_dragEdge == 2) { w = Math.Max(2, mx - _startX); }
-                    else if (_dragEdge == 3) { h = Math.Max(2, my - _startY); }
-                    else if (_dragEdge == 4) { x = Math.Min(mx, _startX + _startW - 2); w = _startX + _startW - x; }
-                    CropPlanner.NormalizeCrop(_srcW, _srcH, x, y, w, h, out ox, out oy, out ow, out oh);
-                }
-                else
-                {
-                    int ax = _dragMode == 0 ? _startX : ((_dragCorner & 1) != 0 ? _startX : _startX + _startW);
-                    int ay = _dragMode == 0 ? _startY : ((_dragCorner & 2) != 0 ? _startY : _startY + _startH);
-                    int x = Math.Min(ax, mx), y = Math.Min(ay, my);
-                    int w = Math.Abs(mx - ax), h = Math.Abs(my - ay);
-                    CropPlanner.NormalizeCrop(_srcW, _srcH, x, y, w, h, out ox, out oy, out ow, out oh);
-                }
-            }
-            else return;
-            SetSelection(ox, oy, ow, oh);
-            if (SelectionChanged != null) SelectionChanged();
-        }
-
-        protected override void OnMouseUp(MouseEventArgs e)
-        {
-            base.OnMouseUp(e);
-            if (_dragging) { _dragging = false; Capture = false; }
         }
     }
 }

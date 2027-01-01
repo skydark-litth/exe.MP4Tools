@@ -25,6 +25,8 @@ namespace FixVideoTimeLine
         public string Title = "";
         public bool IsDefault;
         public bool Selected = true;
+        /// <summary>内嵌封面图（attached_pic）标记：按附件列出，导出为图片文件。</summary>
+        public bool IsCover;
         /// <summary>非流式轨道（章节 / 附件）使用：显示文本或文件名。</summary>
         public string Name = "";
         public string MimeType = "";
@@ -248,10 +250,25 @@ namespace FixVideoTimeLine
                 string type = StrVal(Get(st, "codec_type")).ToLowerInvariant();
                 if (type == "video")
                 {
-                    // 排除封面图（attached_pic）
                     var disp = DictGet(st, "disposition");
                     int attached = disp != null ? IntVal(Get(disp, "attached_pic"), 0) : 0;
-                    if (attached == 1) continue;
+                    if (attached == 1)
+                    {
+                        // 内嵌封面图（attached_pic）：按附件列出，可导出为图片文件
+                        var ct = new SeparateTrack();
+                        ct.Kind = KindAttachment;
+                        ct.IsCover = true;
+                        ct.Index = info.Attachments.Count;
+                        ct.StreamIndex = IntVal(Get(st, "index"), -1);
+                        ct.Codec = StrVal(Get(st, "codec_name")).ToLowerInvariant();
+                        ct.Width = IntVal(Get(st, "width"), 0);
+                        ct.Height = IntVal(Get(st, "height"), 0);
+                        ct.Name = "封面图" + CoverExtension(ct.Codec);
+                        ct.MimeType = CoverMime(ct.Codec);
+                        ct.Title = "封面图";
+                        info.Attachments.Add(ct);
+                        continue;
+                    }
                     var t = new SeparateTrack();
                     t.Kind = KindVideo;
                     t.Index = info.Videos.Count;
@@ -450,6 +467,43 @@ namespace FixVideoTimeLine
             args.Add("-c:s"); args.Add("copy");
             args.Add("-vn"); args.Add("-an"); args.Add("-dn");
             args.Add("-map_chapters"); args.Add("-1");
+            args.Add(output);
+            return args;
+        }
+
+        /// <summary>封面图扩展名：按源流编码映射（mjpeg→jpg，其余常见图片编码取自身扩展名）。</summary>
+        public static string CoverExtension(string codec)
+        {
+            if (codec == "png") return ".png";
+            if (codec == "bmp") return ".bmp";
+            if (codec == "gif") return ".gif";
+            return ".jpg";
+        }
+
+        /// <summary>封面图 MIME 类型。</summary>
+        public static string CoverMime(string codec)
+        {
+            if (codec == "png") return "image/png";
+            if (codec == "bmp") return "image/bmp";
+            if (codec == "gif") return "image/gif";
+            return "image/jpeg";
+        }
+
+        /// <summary>封面图输出名：{主名}_cover{扩展名}。</summary>
+        public static string CoverTargetName(string src, string codec)
+        {
+            return Stem(src) + "_cover" + CoverExtension(codec);
+        }
+
+        /// <summary>封面图导出命令：attached_pic 是视频流（-dump_attachment 不适用），单流复制为图片文件。</summary>
+        public static List<string> BuildCoverArgs(string src, int streamIndex, string output)
+        {
+            var args = new List<string>();
+            AppendHead(args);
+            args.Add("-i"); args.Add(src);
+            args.Add("-map"); args.Add("0:" + streamIndex.ToString(CultureInfo.InvariantCulture));
+            args.Add("-frames:v"); args.Add("1");
+            args.Add("-c"); args.Add("copy");
             args.Add(output);
             return args;
         }

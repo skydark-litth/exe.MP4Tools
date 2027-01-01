@@ -112,7 +112,7 @@ namespace FixVideoTimeLine
             return b;
         }
 
-        /// <summary>文件名用时间标签：HH-MM-SS 或 HH-MM-SS-mmm。</summary>
+        /// <summary>文件名用时间标签：HH_MM_SS 或 HH_MM_SS_mmm（时间内部用下划线，减号只留给「开始-结束」分隔）。</summary>
         public static string FormatTimeTag(double seconds)
         {
             long ms = SecondsToMs(seconds);
@@ -120,8 +120,8 @@ namespace FixVideoTimeLine
             long m = (ms % 3600000) / 60000;
             long s = (ms % 60000) / 1000;
             long r = ms % 1000;
-            string b = h.ToString("00", Inv) + "-" + m.ToString("00", Inv) + "-" + s.ToString("00", Inv);
-            if (r > 0) b += "-" + r.ToString("000", Inv);
+            string b = h.ToString("00", Inv) + "_" + m.ToString("00", Inv) + "_" + s.ToString("00", Inv);
+            if (r > 0) b += "_" + r.ToString("000", Inv);
             return b;
         }
 

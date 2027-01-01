@@ -220,10 +220,12 @@ namespace FixVideoTimeLine
             if (task.Cover.Mode == CoverMode.Frame)
             {
                 // 取帧与成片画面一致：先旋转，再裁切（裁切坐标为源像素，旋转后坐标系不变时仅对不旋转/180°成立；
-                // 为与成片滤镜链保持一致，顺序与 BuildCommand 相同：裁切 → 旋转 → 缩放）
+                // 为与成片滤镜链保持一致，顺序与 BuildCommand 相同：裁切 → 旋转 → 翻转 → 缩放）
                 if (task.HasCrop) vf.Add(CropPlanner.BuildCropFilter(task.CropX, task.CropY, task.CropW, task.CropH));
                 string rot = EncodePlanner.RotationFilter(task.Settings != null ? task.Settings.RotationMode : RotationKind.None);
                 if (rot != null) vf.Add(rot);
+                if (task.Settings != null && task.Settings.FlipHorizontal) vf.Add("hflip");
+                if (task.Settings != null && task.Settings.FlipVertical) vf.Add("vflip");
             }
             if (w > 0 && h > 0) vf.Add(string.Format(CultureInfo.InvariantCulture, "scale={0}:{1}", w, h));
             if (vf.Count > 0) { args.Add("-vf"); args.Add(string.Join(",", vf.ToArray())); }

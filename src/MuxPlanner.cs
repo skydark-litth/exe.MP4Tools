@@ -123,6 +123,14 @@ namespace FixVideoTimeLine
                 {
                     var st = streams[i] as Dictionary<string, object>;
                     if (st == null) continue;
+                    // 排除内嵌封面图（attached_pic）：与分离窗一致，封面不算视频轨
+                    string kind0 = StrVal(Get(st, "codec_type")).ToLowerInvariant();
+                    if (kind0 == "video")
+                    {
+                        var disp0 = DictGet(st, "disposition");
+                        int attached0 = disp0 != null ? IntVal(Get(disp0, "attached_pic"), 0) : 0;
+                        if (attached0 == 1) continue;
+                    }
                     var t = new MuxTrack();
                     t.StreamIndex = IntVal(Get(st, "index"), -1);
                     t.Kind = StrVal(Get(st, "codec_type")).ToLowerInvariant();

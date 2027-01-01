@@ -7,6 +7,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
+using System.Xml;
 
 namespace FixVideoTimeLine
 {
@@ -446,7 +447,9 @@ namespace FixVideoTimeLine
     }
 
     /// <summary>
-    /// 硬件能力探测（编码/解码/GPU 缩放/10bit），启动时后台跑一次并缓存到磁盘。
+    /// 硬件能力探测（视频编码/解码/GPU 缩放/10bit + 硬件编码器矩阵）。
+    /// 仅在启动页每天探测一次，结果以标准 XML 保存到程序目录 hardware_capability.xml；
+    /// 其他窗体只读（GetCached / HardwareFor），不再进行任何真实探测。
     /// 关键：结论必须来自程序自身运行环境下的真实短编码，不能靠环境推断。
     /// </summary>
     internal static class GpuCapabilityProbe
@@ -455,11 +458,24 @@ namespace FixVideoTimeLine
         private static readonly object _probeLock = new object();
         private static GpuCapability _cached;
         private static string _cachedKey = "";
+        private static bool _probing;
         private const int TimeoutMs = 8000;
+        private const string CapabilityFileName = "hardware_capability.xml";
 
         public static string CachePath
         {
-            get { return Path.Combine(AppConfig.Root, "tools", "gpu_capability.json"); }
+            get { return Path.Combine(AppConfig.Root, CapabilityFileName); }
+        }
+
+        private static string Today()
+        {
+            return DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>能力快照是否为当天探测（每天更新一次的判定）。</summary>
+        public static bool IsFreshToday(GpuCapability cap)
+        {
+            return cap != null && string.Equals(cap.ProbeDate ?? "", Today(), StringComparison.Ordinal);
         }
 
         /// <summary>读取 ffmpeg 版本首行（不依赖 FfmpegManager，便于纯代码测试项目复用）。</summary>
@@ -505,75 +521,242 @@ namespace FixVideoTimeLine
                 + "|" + ticks.ToString(CultureInfo.InvariantCulture);
         }
 
-        /// <summary>取能力：内存缓存 → 磁盘缓存 → 真实探测（结果写回磁盘）。</summary>
-        public static GpuCapability Get(string ffmpegExe)
+        /// <summary>只读获取能力（内存 → 程序目录 XML）；绝不启动探测。若启动页探测正在进行则等待其结束。</summary>
+        public static GpuCapability GetCached(string ffmpegExe)
         {
+            if (string.IsNullOrEmpty(ffmpegExe)) return new GpuCapability();
+            lock (_gate)
+            {
+                DateTime deadline = DateTime.UtcNow.AddSeconds(90);
+                while (_probing)
+                {
+                    int ms = (int)(deadline - DateTime.UtcNow).TotalMilliseconds;
+                    if (ms <= 0) break;
+                    Monitor.Wait(_gate, ms);
+                }
+                if (_cached != null) return _cached;
+            }
+            lock (_probeLock)
+            {
+                lock (_gate) { if (_cached != null) return _cached; }
+                GpuCapability cap = LoadXml(CachePath);
+                if (cap != null)
+                {
+                    lock (_gate)
+                    {
+                        if (_cached == null) { _cached = cap; _cachedKey = cap.Key; }
+                        return _cached;
+                    }
+                }
+                return new GpuCapability();
+            }
+        }
+
+        /// <summary>从能力快照还原硬件编码器矩阵（供重编码窗体显示与判定，不触发探测）。</summary>
+        public static HardwareProbe HardwareFor(GpuCapability cap)
+        {
+            var hp = new HardwareProbe();
+            if (cap == null || cap.Hardware == null) return hp;
+            for (int i = 0; i < cap.Hardware.Count; i++)
+            {
+                HwProbeItem it = cap.Hardware[i];
+                if (it == null) continue;
+                VideoCodecKind codec;
+                HardwareKind hw;
+                if (!Enum.TryParse<VideoCodecKind>(it.Codec, true, out codec)) continue;
+                if (!Enum.TryParse<HardwareKind>(it.Hardware, true, out hw)) continue;
+                hp.Set(codec, hw, it.Available, it.Available ? "" : it.Reason);
+            }
+            return hp;
+        }
+
+        /// <summary>启动页专用：当天已探测且 FFmpeg 未变 → 直接读缓存；否则完整探测一次并写回程序目录 XML。</summary>
+        public static GpuCapability GetOrProbeDaily(string ffmpegExe, out bool probed)
+        {
+            probed = false;
             if (string.IsNullOrEmpty(ffmpegExe) || !File.Exists(ffmpegExe)) return new GpuCapability();
             string key = MakeKey(ffmpegExe);
             lock (_gate)
             {
-                if (_cached != null && _cachedKey == key) return _cached;
+                if (_cached != null && _cachedKey == key && IsFreshToday(_cached)) return _cached;
             }
             lock (_probeLock)
             {
-                lock (_gate) { if (_cached != null && _cachedKey == key) return _cached; }
-                GpuCapability cap = Load(key);
-                if (cap == null)
-                {
-                    cap = Probe(ffmpegExe, key);
-                    Save(cap);
-                }
                 lock (_gate)
                 {
-                    _cached = cap;
-                    _cachedKey = key;
+                    if (_cached != null && _cachedKey == key && IsFreshToday(_cached)) return _cached;
                 }
-                return cap;
+                GpuCapability disk = LoadXml(CachePath);
+                if (disk != null && string.Equals(disk.Key, key, StringComparison.Ordinal) && IsFreshToday(disk))
+                {
+                    lock (_gate) { _cached = disk; _cachedKey = key; }
+                    return disk;
+                }
+                lock (_gate) { _probing = true; }
+                try
+                {
+                    GpuCapability cap = Probe(ffmpegExe, key);
+                    cap.ProbeDate = Today();
+                    cap.ProbeTime = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+                    SaveXml(CachePath, cap);
+                    lock (_gate) { _cached = cap; _cachedKey = key; }
+                    probed = true;
+                    return cap;
+                }
+                finally
+                {
+                    lock (_gate) { _probing = false; Monitor.PulseAll(_gate); }
+                }
             }
         }
 
-        /// <summary>强制重新探测（供界面「重新检测」使用）。</summary>
-        public static GpuCapability Refresh(string ffmpegExe)
+        public static GpuCapability GetOrProbeDaily(string ffmpegExe)
         {
-            if (string.IsNullOrEmpty(ffmpegExe) || !File.Exists(ffmpegExe)) return new GpuCapability();
-            lock (_probeLock)
-            {
-                string key = MakeKey(ffmpegExe);
-                GpuCapability cap = Probe(ffmpegExe, key);
-                Save(cap);
-                lock (_gate) { _cached = cap; _cachedKey = key; }
-                return cap;
-            }
+            bool probed;
+            return GetOrProbeDaily(ffmpegExe, out probed);
         }
 
-        private static GpuCapability Load(string key)
+        /// <summary>把能力快照写成标准 XML（UTF-8 无 BOM；先写临时文件再原子替换）。</summary>
+        public static bool SaveXml(string path, GpuCapability cap)
+        {
+            if (string.IsNullOrEmpty(path) || cap == null) return false;
+            try
+            {
+                XmlDocument doc = new XmlDocument();
+                XmlElement root = doc.CreateElement("hardware_capability");
+                doc.AppendChild(root);
+                AddEl(doc, root, "ProbeDate", cap.ProbeDate ?? "");
+                AddEl(doc, root, "ProbeTime", cap.ProbeTime ?? "");
+                AddEl(doc, root, "FfmpegKey", cap.Key ?? "");
+                AddEl(doc, root, "FfmpegVersion", cap.FfmpegVersion ?? "");
+                AddList(doc, root, "Decoders", cap.Decoders);
+                AddList(doc, root, "GpuScalers", cap.GpuScalers);
+                AddList(doc, root, "Encoders", cap.Encoders);
+                AddList(doc, root, "TenBitEncoders", cap.TenBitEncoders);
+                AddList(doc, root, "HwPresetList", cap.HwPresetList);
+                XmlElement hw = doc.CreateElement("HardwareProbe");
+                root.AppendChild(hw);
+                if (cap.Hardware != null)
+                {
+                    for (int i = 0; i < cap.Hardware.Count; i++)
+                    {
+                        HwProbeItem it = cap.Hardware[i];
+                        if (it == null) continue;
+                        XmlElement e = doc.CreateElement("Item");
+                        hw.AppendChild(e);
+                        AddEl(doc, e, "Codec", it.Codec ?? "");
+                        AddEl(doc, e, "Hardware", it.Hardware ?? "");
+                        AddEl(doc, e, "Available", it.Available ? "true" : "false");
+                        AddEl(doc, e, "Reason", it.Reason ?? "");
+                    }
+                }
+                AddEl(doc, root, "DescribeText", cap.DescribeText ?? "");
+                string dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                string tmp = path + ".tmp";
+                XmlWriterSettings ws = new XmlWriterSettings();
+                ws.Indent = true;
+                ws.IndentChars = "  ";
+                ws.Encoding = new UTF8Encoding(false);
+                using (XmlWriter w = XmlWriter.Create(tmp, ws))
+                {
+                    doc.Save(w);
+                }
+                if (File.Exists(path)) File.Delete(path);
+                File.Move(tmp, path);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>读取标准 XML 能力文件（不存在/损坏/根节点不符返回 null）。</summary>
+        public static GpuCapability LoadXml(string path)
         {
             try
             {
-                string path = CachePath;
-                if (!File.Exists(path)) return null;
-                var ser = new JavaScriptSerializer();
-                GpuCapability cap = ser.Deserialize<GpuCapability>(File.ReadAllText(path, Encoding.UTF8));
-                if (cap == null || cap.Key != key) return null;
+                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
+                XmlDocument doc = new XmlDocument();
+                doc.Load(path);
+                XmlElement root = doc.DocumentElement;
+                if (root == null || root.Name != "hardware_capability") return null;
+                GpuCapability cap = new GpuCapability();
+                cap.ProbeDate = StrEl(root, "ProbeDate", "");
+                cap.ProbeTime = StrEl(root, "ProbeTime", "");
+                cap.Key = StrEl(root, "FfmpegKey", "");
+                cap.FfmpegVersion = StrEl(root, "FfmpegVersion", "");
+                ReadList(root, "Decoders", cap.Decoders);
+                ReadList(root, "GpuScalers", cap.GpuScalers);
+                ReadList(root, "Encoders", cap.Encoders);
+                ReadList(root, "TenBitEncoders", cap.TenBitEncoders);
+                ReadList(root, "HwPresetList", cap.HwPresetList);
+                XmlElement hw = ChildEl(root, "HardwareProbe");
+                if (hw != null)
+                {
+                    for (XmlNode n = hw.FirstChild; n != null; n = n.NextSibling)
+                    {
+                        XmlElement e = n as XmlElement;
+                        if (e == null || e.Name != "Item") continue;
+                        HwProbeItem it = new HwProbeItem();
+                        it.Codec = StrEl(e, "Codec", "");
+                        it.Hardware = StrEl(e, "Hardware", "");
+                        it.Available = string.Equals(StrEl(e, "Available", "false"), "true", StringComparison.OrdinalIgnoreCase);
+                        it.Reason = StrEl(e, "Reason", "");
+                        cap.Hardware.Add(it);
+                    }
+                }
+                cap.DescribeText = StrEl(root, "DescribeText", "");
+                if (string.IsNullOrEmpty(cap.Key) && string.IsNullOrEmpty(cap.FfmpegVersion)) return null;
                 return cap;
             }
             catch { return null; }
         }
 
-        private static void Save(GpuCapability cap)
+        private static void AddEl(XmlDocument doc, XmlElement parent, string name, string value)
         {
-            try
+            XmlElement e = doc.CreateElement(name);
+            e.InnerText = value ?? "";
+            parent.AppendChild(e);
+        }
+
+        private static void AddList(XmlDocument doc, XmlElement parent, string name, List<string> items)
+        {
+            XmlElement e = doc.CreateElement(name);
+            parent.AppendChild(e);
+            if (items == null) return;
+            for (int i = 0; i < items.Count; i++)
             {
-                string path = CachePath;
-                string dir = Path.GetDirectoryName(path);
-                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                var ser = new JavaScriptSerializer();
-                string tmp = path + ".tmp";
-                File.WriteAllText(tmp, ser.Serialize(cap), Encoding.UTF8);
-                if (File.Exists(path)) File.Delete(path);
-                File.Move(tmp, path);
+                XmlElement it = doc.CreateElement("Item");
+                it.InnerText = items[i] ?? "";
+                e.AppendChild(it);
             }
-            catch { }
+        }
+
+        private static void ReadList(XmlElement parent, string name, List<string> target)
+        {
+            XmlElement e = ChildEl(parent, name);
+            if (e == null) return;
+            for (XmlNode n = e.FirstChild; n != null; n = n.NextSibling)
+            {
+                XmlElement it = n as XmlElement;
+                if (it != null && it.Name == "Item") target.Add(it.InnerText ?? "");
+            }
+        }
+
+        private static XmlElement ChildEl(XmlElement parent, string name)
+        {
+            if (parent == null) return null;
+            for (XmlNode n = parent.FirstChild; n != null; n = n.NextSibling)
+            {
+                XmlElement e = n as XmlElement;
+                if (e != null && e.Name == name) return e;
+            }
+            return null;
+        }
+
+        private static string StrEl(XmlElement parent, string name, string def)
+        {
+            XmlElement e = ChildEl(parent, name);
+            return e == null ? def : (e.InnerText ?? "");
         }
 
         private static GpuCapability Probe(string ff, string key)
@@ -598,7 +781,7 @@ namespace FixVideoTimeLine
             }
             catch { sample = ""; }
 
-            // 编码器：复用既有 HardwareProbe（2 格式 × 4 硬件家族）
+            // 视频编码器：复用既有 HardwareProbe（2 格式 × 4 硬件家族），同时记录完整矩阵与失败原因
             try
             {
                 HardwareProbe hp = EncodeEngine.ProbeHardware(ff);
@@ -608,13 +791,24 @@ namespace FixVideoTimeLine
                 hws.Add(HardwareKind.Nvenc); hws.Add(HardwareKind.Qsv);
                 hws.Add(HardwareKind.Amf); hws.Add(HardwareKind.Mf);
                 for (int ci = 0; ci < codecs.Count; ci++)
+                {
                     for (int hi = 0; hi < hws.Count; hi++)
-                        if (hp.IsAvailable(codecs[ci], hws[hi]))
+                    {
+                        bool ok = hp.IsAvailable(codecs[ci], hws[hi]);
+                        HwProbeItem item = new HwProbeItem();
+                        item.Codec = codecs[ci].ToString();
+                        item.Hardware = hws[hi].ToString();
+                        item.Available = ok;
+                        item.Reason = ok ? "" : hp.Reason(codecs[ci], hws[hi]);
+                        cap.Hardware.Add(item);
+                        if (ok)
                         {
                             string enc = EncodePlanner.VideoEncoderName(codecs[ci], true, hws[hi]);
                             cap.Encoders.Add(enc);
                             cap.HwPresetList.Add(EncodePlanner.HardwareLabel(hws[hi]));
                         }
+                    }
+                }
             }
             catch { }
 
@@ -1384,10 +1578,10 @@ namespace FixVideoTimeLine
                 + s.ToString("00", CultureInfo.InvariantCulture);
         }
 
-        /// <summary>槽位展示行：空闲「槽 N：空闲」，运行中「槽 N：标签 进度 剩 HH:MM:SS」。</summary>
+        /// <summary>进程槽位展示行：空闲「进程 N：空闲」，运行中「进程 N：标签 进度 剩 HH:MM:SS」。</summary>
         public static string FormatSlotLine(int slotNo, SlotInfo info)
         {
-            string head = "槽 " + slotNo.ToString(CultureInfo.InvariantCulture) + "：";
+            string head = "进程 " + slotNo.ToString(CultureInfo.InvariantCulture) + "：";
             if (info == null || string.IsNullOrEmpty(info.Text)) return head + "空闲";
             string eta = info.RemainingSeconds < 0 ? "--:--:--" : FormatCountdown(info.RemainingSeconds);
             return head + info.Text + " 剩 " + eta;

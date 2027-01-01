@@ -8,28 +8,33 @@ using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
+using FormNewUI;
+
 namespace FixVideoTimeLine
 {
     /// <summary>音视频分离窗口：把源文件的视频、音频、字幕、章节、附件分别导出为独立文件。</summary>
     internal class SeparateForm : Form
     {
-        private TextBox _txtSource;
+        private UiText _txtSource;
         private Button _btnPickSource;
         private Label _lblMedia;
         private ToolTip _tip;
 
-        private TabControl _tabs;
-        private TabPage _tpVideo, _tpAudio, _tpSubtitle, _tpChapter, _tpAttachment;
+        private UiTabs _tabs;
+        private Panel _tpVideo, _tpAudio, _tpSubtitle, _tpChapter, _tpAttachment;
         private DataGridView _dgvVideo, _dgvAudio, _dgvSubtitle, _dgvChapter, _dgvAttachment;
         private Label _lblVideoEmpty, _lblAudioEmpty, _lblSubtitleEmpty, _lblChapterEmpty, _lblAttachmentEmpty;
 
-        private ComboBox _cmbAudioCodec, _cmbAudioBitrate, _cmbAudioSampleRate;
+        private UiCombo _cmbAudioCodec, _cmbAudioBitrate, _cmbAudioSampleRate;
 
-        private Button _btnStart, _btnStop;
-        private ProgressBar _progress;
-        private ProgressBarSkin _progressSkin;
+        private Button _btnStart, _btnStop, _btnBrowseOutDir, _btnOpenOut;
+        private UiText _txtOutDir;
+        private bool _outDirManual;
+        private string _lastOkOutDir;   // 最近一次分离成功的输出目录（分离完成后「打开输出文件夹」可用）
+        private UiProgressBar _progress;
         private Label _lblProgress;
         private RichTextBox _txtLog;
+        private Panel _logBox;
         private Font _boldFont, _monoFont;
 
         private SeparateInfo _info;
@@ -47,11 +52,24 @@ namespace FixVideoTimeLine
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
-            ClientSize = new Size(1200, 760);
+            ClientSize = new Size(1200, 728);
             Font = new Font("Microsoft YaHei UI", 9f);
             AllowDrop = true;
             InitializeUi();
-            DpiScaling.Apply(this);
+            // 卡片式分组：子控件整体下移让出卡片内标题区（须在 UiDpi 之前，逻辑像素）
+            UiTheme.CompactAllGroups(this, 12);
+            UiTheme.SkinAllGroupsAsCards(this);
+            UiDpi.Apply(this);
+            // Win11 浅色外观：窗体底色 + 圆角卡片分组 + 圆角按钮/复选单选自绘 + DWM 圆角与 Mica
+            UiTheme.Apply(this);
+            UiTheme.MakePrimary(_btnStart);
+            UiTheme.NormalizePanelBacks(this);
+            UiTheme.SkinGrid(_dgvVideo);
+            UiTheme.SkinGrid(_dgvAudio);
+            UiTheme.SkinGrid(_dgvSubtitle);
+            UiTheme.SkinGrid(_dgvChapter);
+            UiTheme.SkinGrid(_dgvAttachment);
+            UiTheme.SkinRecursive(this);
             LayoutRunButtons();
             DpiChanged += delegate { if (!IsDisposed && !Disposing) ApplyGridMetrics(); };
             FormClosing += delegate(object s, FormClosingEventArgs e)
@@ -99,9 +117,9 @@ namespace FixVideoTimeLine
             return b;
         }
 
-        private static TextBox MakeText(int x, int y, int w, int h, Control parent)
+        private static UiText MakeText(int x, int y, int w, int h, Control parent)
         {
-            var t = new TextBox();
+            var t = new UiText();
             t.Location = new Point(x, y);
             t.Size = new Size(w, h);
             parent.Controls.Add(t);
@@ -133,6 +151,7 @@ namespace FixVideoTimeLine
             g.RowTemplate.Height = g.LogicalToDeviceUnits(24);
             g.AllowUserToAddRows = false;
             g.ReadOnly = false;
+            g.AllowUserToResizeColumns = true;   // 列标题可横向拖动改变列宽
             g.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
             g.MultiSelect = true;
             parent.Controls.Add(g);
@@ -169,13 +188,14 @@ namespace FixVideoTimeLine
             {
                 DataGridView g = grids[i];
                 if (g == null) continue;
-                g.ColumnHeadersHeight = g.LogicalToDeviceUnits(26);
-                g.RowTemplate.Height = g.LogicalToDeviceUnits(24);
+                g.ColumnHeadersHeight = g.LogicalToDeviceUnits(32);
+                g.RowTemplate.Height = g.LogicalToDeviceUnits(28);
                 for (int j = 0; j < g.Columns.Count; j++)
                 {
                     object tag = g.Columns[j].Tag;
                     if (tag is int) g.Columns[j].Width = g.LogicalToDeviceUnits((int)tag);
                 }
+                UiGrid.FitLastColumn(g, 90);
             }
         }
 
@@ -185,7 +205,7 @@ namespace FixVideoTimeLine
         {
             _tip = new ToolTip();
 
-            var gSrc = MakeGroup("源文件", 8, 8, 1184, 108);
+            var gSrc = MakeGroup("", 8, 8, 1184, 108);
             MakeLabel("源文件：", 14, 26, 64, 24, gSrc);
             _txtSource = MakeText(78, 22, 964, 26, gSrc);
             _txtSource.ReadOnly = true;
@@ -195,89 +215,107 @@ namespace FixVideoTimeLine
             _lblMedia.ForeColor = Color.FromArgb(0x55, 0x55, 0x55);
             _lblMedia.UseMnemonic = false;
 
-            _tabs = new TabControl();
+            _tabs = new UiTabs();
             _tabs.Location = new Point(8, 124);
-            _tabs.Size = new Size(1184, 330);
+            _tabs.Size = new Size(1184, 282);
             Controls.Add(_tabs);
+
+            // 输出目录：默认 <源目录>\FFoutput，可浏览指定（分离一次产出多个文件，按目录输出）
+            MakeLabel("输出文件夹：", 14, 418, 76, 26, this).TextAlign = ContentAlignment.MiddleLeft;
+            _txtOutDir = MakeText(94, 417, 1000, 28, this);
+            _txtOutDir.TextChanged += delegate { if (!_uiLoading) _outDirManual = true; };
+            _btnBrowseOutDir = MakeButton("浏览…", 1102, 415, 82, 30, this);
+            _btnBrowseOutDir.Click += delegate { OnBrowseOutDir(); };
 
             _tpVideo = MakeTabPage("视频");
             _lblVideoEmpty = MakeEmptyLabel(_tpVideo);
-            _dgvVideo = MakeGrid(10, 46, 1156, 238, _tpVideo);
+            _dgvVideo = MakeGrid(10, 10, 1156, 190, _tpVideo);
             AddCheckColumn(_dgvVideo, "导出", 48);
             AddColumn(_dgvVideo, "轨道说明", 520, true);
             AddColumn(_dgvVideo, "编码", 110, true);
             AddColumn(_dgvVideo, "分辨率", 120, true);
             AddColumn(_dgvVideo, "帧率", 100, true);
-            AddColumn(_dgvVideo, "语言 / 标题", 250, true);
+            AddColumn(_dgvVideo, "语言 / 标题", 258, true);
 
             _tpAudio = MakeTabPage("音频");
-            MakeLabel("音频编码：", 14, 12, 68, 26, _tpAudio);
-            _cmbAudioCodec = new ComboBox();
+            _lblAudioEmpty = MakeEmptyLabel(_tpAudio);
+            _dgvAudio = MakeGrid(10, 10, 1156, 190, _tpAudio);
+            AddCheckColumn(_dgvAudio, "导出", 48);
+            AddColumn(_dgvAudio, "轨道说明", 460, true);
+            AddColumn(_dgvAudio, "编码", 110, true);
+            AddColumn(_dgvAudio, "声道", 80, true);
+            AddColumn(_dgvAudio, "采样率", 110, true);
+            AddColumn(_dgvAudio, "码率", 140, true);
+            AddColumn(_dgvAudio, "语言 / 标题", 208, true);
+            // 统一音频设置行放到列表下方（与视频重编码音频页一致），文字与控件垂直居中对齐
+            MakeLabel("音频编码：", 14, 212, 68, 28, _tpAudio).TextAlign = ContentAlignment.MiddleLeft;
+            _cmbAudioCodec = new UiCombo();
             _cmbAudioCodec.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbAudioCodec.Location = new Point(86, 12);
-            _cmbAudioCodec.Size = new Size(84, 26);
+            _cmbAudioCodec.Location = new Point(86, 212);
+            _cmbAudioCodec.Size = new Size(UiTheme.ComboWidth, 28);
             _cmbAudioCodec.Items.Add("copy"); _cmbAudioCodec.Items.Add("AAC"); _cmbAudioCodec.Items.Add("MP3");
             _cmbAudioCodec.SelectedIndex = 0;
             _cmbAudioCodec.SelectedIndexChanged += delegate { OnAudioSettingChanged(); };
             _tpAudio.Controls.Add(_cmbAudioCodec);
-            MakeLabel("码率：", 184, 12, 44, 26, _tpAudio);
-            _cmbAudioBitrate = new ComboBox();
+            MakeLabel("码率：", 256, 212, 44, 28, _tpAudio).TextAlign = ContentAlignment.MiddleLeft;
+            _cmbAudioBitrate = new UiCombo();
             _cmbAudioBitrate.DropDownStyle = ComboBoxStyle.DropDown;
-            _cmbAudioBitrate.Location = new Point(230, 12);
-            _cmbAudioBitrate.Size = new Size(96, 26);
+            _cmbAudioBitrate.Location = new Point(302, 212);
+            _cmbAudioBitrate.Size = new Size(UiTheme.ComboWidth, 28);
             string[] brs = EncodePlanner.AudioBitratePresetLabels();
             for (int i = 0; i < brs.Length; i++) _cmbAudioBitrate.Items.Add(brs[i]);
             _cmbAudioBitrate.Text = "192";
             _cmbAudioBitrate.TextChanged += delegate { OnAudioSettingChanged(); };
             _tpAudio.Controls.Add(_cmbAudioBitrate);
-            MakeLabel("采样率：", 340, 12, 56, 26, _tpAudio);
-            _cmbAudioSampleRate = new ComboBox();
+            MakeLabel("采样率：", 472, 212, 56, 28, _tpAudio).TextAlign = ContentAlignment.MiddleLeft;
+            _cmbAudioSampleRate = new UiCombo();
             _cmbAudioSampleRate.DropDownStyle = ComboBoxStyle.DropDown;
-            _cmbAudioSampleRate.Location = new Point(398, 12);
-            _cmbAudioSampleRate.Size = new Size(96, 26);
+            _cmbAudioSampleRate.Location = new Point(530, 212);
+            _cmbAudioSampleRate.Size = new Size(UiTheme.ComboWidth, 28);
             string[] srs = EncodePlanner.SampleRatePresetLabels();
             for (int i = 0; i < srs.Length; i++) _cmbAudioSampleRate.Items.Add(srs[i]);
             _cmbAudioSampleRate.Text = "原始";
             _cmbAudioSampleRate.TextChanged += delegate { OnAudioSettingChanged(); };
             _tpAudio.Controls.Add(_cmbAudioSampleRate);
-            MakeLabel("选择 copy 时码率与采样率不可用，保持源音频原样导出", 512, 14, 600, 24, _tpAudio).ForeColor = Color.FromArgb(0x66, 0x66, 0x66);
-            _lblAudioEmpty = MakeEmptyLabel(_tpAudio);
-            _dgvAudio = MakeGrid(10, 46, 1156, 238, _tpAudio);
-            AddCheckColumn(_dgvAudio, "导出", 48);
-            AddColumn(_dgvAudio, "轨道说明", 520, true);
-            AddColumn(_dgvAudio, "编码", 110, true);
-            AddColumn(_dgvAudio, "声道", 80, true);
-            AddColumn(_dgvAudio, "采样率", 110, true);
-            AddColumn(_dgvAudio, "码率", 180, true);
-            AddColumn(_dgvAudio, "语言 / 标题", 250, true);
+            Label lblCopyNote = MakeLabel("选择 copy 时码率与采样率不可用，保持源音频原样导出", 702, 212, 450, 28, _tpAudio);
+            lblCopyNote.ForeColor = Color.FromArgb(0x66, 0x66, 0x66);
+            lblCopyNote.TextAlign = ContentAlignment.MiddleLeft;   // v3.5：与同一行下拉框垂直中心对齐
 
             _tpSubtitle = MakeTabPage("字幕");
             _lblSubtitleEmpty = MakeEmptyLabel(_tpSubtitle);
-            _dgvSubtitle = MakeGrid(10, 46, 1156, 238, _tpSubtitle);
+            _dgvSubtitle = MakeGrid(10, 10, 1156, 190, _tpSubtitle);
             AddCheckColumn(_dgvSubtitle, "导出", 48);
-            AddColumn(_dgvSubtitle, "轨道说明", 740, true);
-            AddColumn(_dgvSubtitle, "编码", 140, true);
-            AddColumn(_dgvSubtitle, "语言 / 标题", 360, true);
+            AddColumn(_dgvSubtitle, "轨道说明", 660, true);
+            AddColumn(_dgvSubtitle, "编码", 130, true);
+            AddColumn(_dgvSubtitle, "语言 / 标题", 318, true);
 
             _tpChapter = MakeTabPage("章节");
             _lblChapterEmpty = MakeEmptyLabel(_tpChapter);
-            _dgvChapter = MakeGrid(10, 46, 1156, 238, _tpChapter);
+            _dgvChapter = MakeGrid(10, 10, 1156, 190, _tpChapter);
             AddCheckColumn(_dgvChapter, "导出", 48);
-            AddColumn(_dgvChapter, "序号", 60, true);
+            AddColumn(_dgvChapter, "序号", 84, true);
             AddColumn(_dgvChapter, "开始", 130, true);
             AddColumn(_dgvChapter, "结束", 130, true);
-            AddColumn(_dgvChapter, "标题", 760, true);
+            AddColumn(_dgvChapter, "标题", 764, true);
 
             _tpAttachment = MakeTabPage("附件");
             _lblAttachmentEmpty = MakeEmptyLabel(_tpAttachment);
-            _dgvAttachment = MakeGrid(10, 46, 1156, 238, _tpAttachment);
+            _dgvAttachment = MakeGrid(10, 10, 1156, 190, _tpAttachment);
             AddCheckColumn(_dgvAttachment, "导出", 48);
-            AddColumn(_dgvAttachment, "文件名", 420, true);
-            AddColumn(_dgvAttachment, "类型", 240, true);
-            AddColumn(_dgvAttachment, "编码", 160, true);
-            AddColumn(_dgvAttachment, "大小", 120, true);
+            AddColumn(_dgvAttachment, "文件名", 500, true);
+            AddColumn(_dgvAttachment, "类型", 290, true);
+            AddColumn(_dgvAttachment, "编码", 190, true);
+            AddColumn(_dgvAttachment, "大小", 128, true);
+            DataGridView[] allGrids = new DataGridView[] { _dgvVideo, _dgvAudio, _dgvSubtitle, _dgvChapter, _dgvAttachment };
+            for (int gi = 0; gi < allGrids.Length; gi++)
+            {
+                UiGrid.EnableLastColumnDrag(allGrids[gi]);
+                UiGrid.MarkLastColumn(allGrids[gi]);
+                // v3.4：末列填满可用宽度（扣除竖滚动条），列宽合计正好等于表宽，不再出现横向滚动条
+                UiGrid.EnableLastColumnFit(allGrids[gi], 90);
+            }
 
-            var gRun = MakeGroup("执行", 8, 462, 1184, 290);
+            var gRun = MakeGroup("", 8, 462, 1184, 262);
             _boldFont = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
             _btnStart = MakeButton("开始分离", 14, 20, 110, 34, gRun);
             _btnStart.Font = _boldFont;
@@ -285,46 +323,60 @@ namespace FixVideoTimeLine
             _btnStop = MakeButton("停止", 14, 20, 110, 34, gRun);
             _btnStop.Click += delegate { _stopRequested = true; };
             _btnStop.Enabled = false;
+            // 打开输出文件夹：最右；分离成功后才可用（与截取/重编码窗一致）
+            _btnOpenOut = MakeButton("打开输出文件夹", 14, 20, 128, 34, gRun);
+            _btnOpenOut.Enabled = false;
+            _btnOpenOut.Click += delegate { OnOpenOutFolder(); };
             gRun.Resize += delegate { LayoutRunButtons(); };
 
-            _progress = new ProgressBar();
-            _progress.Location = new Point(14, 64);
+            _progress = new UiProgressBar();
+            _progress.Location = new Point(14, 58);
             _progress.Size = new Size(1156, 26);
             _progress.Minimum = 0;
             _progress.Maximum = 100;
             gRun.Controls.Add(_progress);
             _monoFont = new Font("Consolas", 9f);
-            _progressSkin = new ProgressBarSkin(_progress, _monoFont);
-            _progressSkin.SetText("总进度：0%", null);
-            _lblProgress = MakeLabel("就绪", 14, 96, 1156, 22, gRun);
+            _progress.TextFont = Font;
+            _progress.SetText("总进度：0%", null);
+            // 日志区（含状态行）：状态文字放进圆角框内顶部，框外不再有游离文字
+            _logBox = new Panel();
+            _logBox.Location = new Point(14, 90);
+            _logBox.Size = new Size(1156, 160);
+            _logBox.BackColor = Color.White;
+            gRun.Controls.Add(_logBox);
+            UiTheme.MakeInputBox(_logBox);
+
+            _lblProgress = MakeLabel("就绪", 10, 4, 1136, 18, _logBox);
             _lblProgress.ForeColor = Color.FromArgb(0x55, 0x55, 0x55);
+            _lblProgress.TextAlign = ContentAlignment.MiddleLeft;
+            _lblProgress.AutoEllipsis = true;
+            _lblProgress.BackColor = Color.White;
+
             _txtLog = new RichTextBox();
-            _txtLog.Location = new Point(14, 124);
-            _txtLog.Size = new Size(1156, 152);
+            _txtLog.Location = new Point(2, 24);
+            _txtLog.Size = new Size(_logBox.Width - 4, _logBox.Height - 26);
             _txtLog.ReadOnly = true;
-            _txtLog.BorderStyle = BorderStyle.FixedSingle;
             _txtLog.BackColor = Color.White;
-            _txtLog.Font = new Font("Microsoft YaHei UI", 8.5f);
+            _txtLog.BorderStyle = BorderStyle.None;
+            _txtLog.Font = new Font("Microsoft YaHei UI", 9f);   // 工作日志区字体全程序统一（与重编码页一致）
             _txtLog.ScrollBars = RichTextBoxScrollBars.Vertical;
-            gRun.Controls.Add(_txtLog);
+            _txtLog.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+            _logBox.Controls.Add(_txtLog);
 
             UpdateAudioEnable();
             UpdateButtons();
         }
 
-        private TabPage MakeTabPage(string text)
+        private Panel MakeTabPage(string text)
         {
-            var tp = new TabPage(text);
-            tp.BackColor = Color.FromArgb(0xF0, 0xF0, 0xF0);
-            _tabs.TabPages.Add(tp);
-            return tp;
+            return _tabs.AddPage(text);
         }
 
-        private static Label MakeEmptyLabel(TabPage tp)
+        private static Label MakeEmptyLabel(Panel tp)
         {
             var l = new Label();
             l.AutoSize = false;
-            l.Location = new Point(14, 14);
+            l.Location = new Point(14, 18);
             l.Size = new Size(1130, 26);
             l.Font = new Font("Microsoft YaHei UI", 9f);
             l.ForeColor = Color.FromArgb(0x77, 0x77, 0x77);
@@ -334,17 +386,18 @@ namespace FixVideoTimeLine
             return l;
         }
 
-        /// <summary>执行区按钮靠右排列：停止 ← 开始分离（按组内当前客户区宽度右对齐，右端留 14 逻辑像素边距）。</summary>
+        /// <summary>执行区按钮靠右排列：打开输出文件夹 ← 停止 ← 开始分离（按组内当前客户区宽度右对齐，右端留 14 逻辑像素边距）。</summary>
         private void LayoutRunButtons()
         {
-            if (_btnStart == null || _btnStop == null) return;
+            if (_btnStart == null || _btnStop == null || _btnOpenOut == null) return;
             Control g = _btnStart.Parent;
             if (g == null) return;
             int pad = g.LogicalToDeviceUnits(14);
             int gap = g.LogicalToDeviceUnits(10);
             int right = g.ClientSize.Width - pad;
             int y = _btnStart.Top;
-            _btnStop.Location = new Point(right - _btnStop.Width, y);
+            _btnOpenOut.Location = new Point(right - _btnOpenOut.Width, y);
+            _btnStop.Location = new Point(_btnOpenOut.Left - gap - _btnStop.Width, y);
             _btnStart.Location = new Point(_btnStop.Left - gap - _btnStart.Width, y);
         }
 
@@ -353,9 +406,32 @@ namespace FixVideoTimeLine
             bool busy = _running;
             _btnStart.Enabled = !busy && _info != null && _info.Probed && _info.TracksOf(SeparatePlanner.KindVideo).Count + _info.Audios.Count + _info.Subtitles.Count + _info.Chapters.Count + _info.Attachments.Count > 0;
             _btnStop.Enabled = busy;
+            _btnOpenOut.Enabled = !busy && !string.IsNullOrEmpty(_lastOkOutDir) && Directory.Exists(_lastOkOutDir);
             _btnPickSource.Enabled = !busy;
+            _btnBrowseOutDir.Enabled = !busy;
             _cmbAudioCodec.Enabled = !busy;
             UpdateAudioEnable();
+        }
+
+        /// <summary>打开最近一次分离成功的输出文件夹。</summary>
+        private void OnOpenOutFolder()
+        {
+            string dir = _lastOkOutDir;
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return;
+            try { System.Diagnostics.Process.Start("explorer.exe", "\"" + dir + "\""); } catch { }
+        }
+
+        /// <summary>浏览选择分离输出文件夹（分离一次产出多个文件，按目录输出）。</summary>
+        private void OnBrowseOutDir()
+        {
+            string init = _txtOutDir.Text.Trim();
+            if (init.Length == 0 && !string.IsNullOrEmpty(_srcPath)) init = SeparatePlanner.OutDir(_srcPath);
+            string picked = NativeDialog.PickFolder("选择分离输出文件夹", init, Handle);
+            if (string.IsNullOrEmpty(picked)) return;
+            _uiLoading = true;
+            try { _txtOutDir.Text = picked; }
+            finally { _uiLoading = false; }
+            _outDirManual = true;
         }
 
         private void UpdateAudioEnable()
@@ -374,6 +450,7 @@ namespace FixVideoTimeLine
 
         private void AppendLog(Color c, string text)
         {
+            Log.Ui(c, text);
             if (_txtLog == null || IsDisposed || Disposing) return;
             try
             {
@@ -411,6 +488,12 @@ namespace FixVideoTimeLine
             _srcPath = path;
             _info = null;
             _txtSource.Text = path;
+            if (!_outDirManual)
+            {
+                _uiLoading = true;
+                try { _txtOutDir.Text = SeparatePlanner.OutDir(path); }
+                finally { _uiLoading = false; }
+            }
             _lblMedia.Text = "正在读取媒体信息…";
             _lblMedia.ForeColor = Color.FromArgb(0x55, 0x55, 0x55);
             _tip.SetToolTip(_lblMedia, "");
@@ -700,7 +783,8 @@ namespace FixVideoTimeLine
             int asr = 0;
             if (!EncodePlanner.TryParseSampleRate(_cmbAudioSampleRate.Text, out asr)) asr = 0;
 
-            string outDir = SeparatePlanner.OutDir(_srcPath);
+            string outDir = _txtOutDir.Text.Trim();
+            if (outDir.Length == 0) outDir = SeparatePlanner.OutDir(_srcPath);
             string outWay = "视频 stream copy（无损）";
             if (selA.Count > 0)
             {
@@ -759,6 +843,17 @@ namespace FixVideoTimeLine
             for (int i = 0; i < selAtt.Count; i++)
             {
                 SeparateTrack t = selAtt[i];
+                if (t.IsCover)
+                {
+                    // 内嵌封面图：单流复制为图片文件（attached_pic 是视频流，不能用 -dump_attachment）
+                    string covName = SeparatePlanner.CoverTargetName(_srcPath, t.Codec);
+                    string covOut = SeparatePlanner.ResolveTarget(Path.Combine(outDir, covName));
+                    var covStep = new Step();
+                    covStep.Kind = SeparatePlanner.KindAttachment; covStep.Index = t.Index; covStep.Output = covOut;
+                    covStep.Args = SeparatePlanner.BuildCoverArgs(_srcPath, t.StreamIndex, covOut);
+                    steps.Add(covStep);
+                    continue;
+                }
                 string name = SeparatePlanner.AttachmentTargetName(_srcPath, t.Index, t.Name);
                 string outPath = SeparatePlanner.ResolveTarget(Path.Combine(outDir, name));
                 var st = new Step();
@@ -769,6 +864,7 @@ namespace FixVideoTimeLine
 
             _running = true;
             _stopRequested = false;
+            _lastOkOutDir = null;   // 新一轮分离：先收回「打开输出文件夹」，全部成功后再开放
             SetProgressValue(0);
             UpdateButtons();
             AppendLog(Color.FromArgb(0x1B, 0x4F, 0x8A), "开始音视频分离：共 " + steps.Count + " 个输出");
@@ -779,13 +875,12 @@ namespace FixVideoTimeLine
         }
 
         private int _runSeq;
-        private int _stepDone;
 
         private void SetProgressValue(int pct)
         {
             int p = Math.Min(100, Math.Max(0, pct));
             try { _progress.Value = p; } catch { }
-            if (_progressSkin != null) _progressSkin.SetText("总进度：" + p.ToString(CultureInfo.InvariantCulture) + "%", null);
+            _progress.SetText("总进度：" + p.ToString(CultureInfo.InvariantCulture) + "%", null);
         }
 
         private static string JoinArgs(List<string> args)
@@ -842,6 +937,8 @@ namespace FixVideoTimeLine
 
         private void RunSteps(string ffmpeg, List<Step> steps, string outDir, int runId)
         {
+            Log.Open();
+            Log.Info("===== " + AppConfig.SeparateFeatureName + " v" + AppConfig.AppVer + " 开始 =====");
             int done = 0;
             int total = steps.Count;
             bool stopped = false;
@@ -907,7 +1004,7 @@ namespace FixVideoTimeLine
                 failMsg = ex.Message;
                 Log.Err(ex.ToString());
             }
-            if (produced > 0) Log.Ok("输出目录：" + outDir);
+            if (produced > 0) Log.Ok("输出文件夹：" + outDir);
             Log.Close();
 
             int totalOut = produced;
@@ -918,23 +1015,24 @@ namespace FixVideoTimeLine
                 if (stopped)
                 {
                     SetProgressValue(0);
-                    if (_progressSkin != null) _progressSkin.SetText("已停止", null);
+                    _progress.SetText("已停止", null);
                     _lblProgress.Text = "已停止";
                     AppendLog(Color.FromArgb(0x99, 0x35, 0x56), "已停止，已输出的 " + totalOut + " 个文件保留，当前半成品已清理。");
                 }
                 else if (failMsg.Length == 0)
                 {
                     SetProgressValue(100);
-                    if (_progressSkin != null) _progressSkin.SetText("总进度：100%", null);
+                    _progress.SetText("总进度：100%", null);
                     _lblProgress.Text = "完成 " + totalOut + "/" + total + " 个输出";
-                    AppendLog(Color.FromArgb(0x0F, 0x6E, 0x56), "全部完成，输出目录：" + outDir);
+                    _lastOkOutDir = Directory.Exists(outDir) ? outDir : null;   // 分离完成 → 「打开输出文件夹」可用
+                    AppendLog(Color.FromArgb(0x0F, 0x6E, 0x56), "全部完成，输出文件夹：" + outDir);
                     MessageBox.Show(this, "音视频分离完成，共输出 " + totalOut + " 个文件\r\n输出位置：" + outDir,
                         AppConfig.AppName, MessageBoxButtons.OK, MessageBoxIcon.Information);
                 }
                 else
                 {
                     SetProgressValue((int)Math.Min(100, (produced * 100.0) / Math.Max(1, total)));
-                    if (_progressSkin != null) _progressSkin.SetText("失败", null);
+                    _progress.SetText("失败", null);
                     _lblProgress.Text = "失败";
                     AppendLog(Color.FromArgb(0xC0, 0x30, 0x30), "失败（" + (failName.Length > 0 ? failName + "：" : "") + failMsg + "），已完成 " + totalOut + " 个输出保留。");
                 }
@@ -947,8 +1045,7 @@ namespace FixVideoTimeLine
             if (disposing)
             {
                 _stopRequested = true;
-                if (_progressSkin != null) { _progressSkin.Dispose(); _progressSkin = null; }
-                if (_boldFont != null) { _boldFont.Dispose(); _boldFont = null; }
+                                if (_boldFont != null) { _boldFont.Dispose(); _boldFont = null; }
                 if (_monoFont != null) { _monoFont.Dispose(); _monoFont = null; }
                 if (_tip != null) { _tip.Dispose(); _tip = null; }
             }
